@@ -5,6 +5,7 @@ mod e2e_padded_files;
 mod e2e_stream;
 mod e2e_unselected_files;
 mod e2e_v2;
+mod e2e_v2_hashes;
 mod fake_peer;
 pub mod test_util;
-mod v2_torrent;
+pub(crate) mod v2_torrent;
