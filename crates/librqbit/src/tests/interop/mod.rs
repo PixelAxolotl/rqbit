@@ -27,6 +27,7 @@ use tokio::{
     time::timeout,
 };
 
+mod bittorrent_v2;
 mod smoke;
 
 /// The environment variable that points at a Python interpreter with `libtorrent` installed.
