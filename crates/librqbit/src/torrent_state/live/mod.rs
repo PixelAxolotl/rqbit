@@ -415,7 +415,7 @@ impl TorrentStateLive {
         let up_speed_estimator = SpeedEstimator::default();
 
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
-        let lengths = *paused.chunk_tracker.get_lengths();
+        let lengths = paused.chunk_tracker.get_lengths().clone();
 
         // Caller-supplied download order wins and is kept verbatim. Otherwise sort
         // by filename, cause many torrents have random sort order. Ids missing
@@ -481,7 +481,7 @@ impl TorrentStateLive {
                 have_bytes: AtomicU64::new(have_bytes),
                 ..Default::default()
             },
-            lengths,
+            lengths: lengths.clone(),
             peer_limiter: {
                 let limit = paused.shared.options.peer_limit.load(Ordering::SeqCst);
                 PeerLimiter::new(limit)
