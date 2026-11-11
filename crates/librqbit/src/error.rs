@@ -44,6 +44,9 @@ pub enum Error {
     #[error("timeout {0}")]
     Timeout(&'static str),
 
+    #[error("encrypted handshake with {0} failed: {1}")]
+    EncryptedHandshake(std::net::SocketAddr, String),
+
     #[error("peer disconnected while reading handshake")]
     PeerDisconnectedReadingHandshake,
     #[error("peer disconnected")]
