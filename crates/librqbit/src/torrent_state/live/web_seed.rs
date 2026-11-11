@@ -125,6 +125,24 @@ pub(super) fn write_to_disk(
         None => return Ok(()),
     };
 
+    // Pieces whose expected hash is unknown (BEP 52: the piece layer of their file was
+    // not fetched yet) are never reserved. Should one complete all the same, it cannot be
+    // trusted: it fails like a piece whose hash did not match, and is downloaded again.
+    if !state.metadata.info.can_verify_piece(chunk_info.piece_index) {
+        warn!(
+            id = state.shared.id,
+            info_hash = ?state.shared.info_hash,
+            ?addr,
+            "piece={index} cannot be verified yet: its piece layer is not known"
+        );
+        state
+            .lock_write("mark_piece_unverifiable")
+            .get_pieces_mut()?
+            .mark_piece_hash_failed(chunk_info.piece_index);
+        state.new_pieces_notify.notify_waiters();
+        anyhow::bail!("piece {index} cannot be verified: its piece layer is not known")
+    }
+
     match state
         .file_ops()
         .check_piece(chunk_info.piece_index)
@@ -311,7 +329,9 @@ fn reserve(state: &TorrentStateLive, addr: PeerHandle) -> Option<ValidPieceIndex
         priority_pieces: state.streams.iter_next_pieces(&state.lengths),
         file_priorities,
         file_infos: &state.metadata.file_infos,
-        peer_has_piece: |_| true,
+        // A piece whose expected hash is not known yet (BEP 52: its file's piece
+        // layer is still being fetched from peers) could not be checked.
+        peer_has_piece: |p| state.metadata.info.can_verify_piece(p),
         can_steal: |_| false,
     }) {
         AcquireResult::Reserved(p) => Some(p),

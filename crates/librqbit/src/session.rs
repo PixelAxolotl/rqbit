@@ -1313,7 +1313,9 @@ impl Session {
                         info_hash: torrent.meta.info_hash,
                         info_hash_v2: torrent.meta.info_hash_v2,
                         metadata: Some(TorrentMetadata::new(
-                            torrent.meta.validate_with_piece_layers()?,
+                            // BEP 52: the piece layers missing from the file are asked of
+                            // peers, their pieces are not downloaded until then.
+                            torrent.meta.validate_with_known_piece_layers()?,
                             torrent.torrent_bytes,
                             torrent.meta.info.raw_bytes.0,
                         )?),
@@ -1827,7 +1829,7 @@ impl Session {
         merge_two_optional_streams(merge_two_optional_streams(dht_rx, tracker_rx), lsd_rx)
     }
 
-    async fn try_update_persistence_metadata(&self, handle: &ManagedTorrentHandle) {
+    pub(crate) async fn try_update_persistence_metadata(&self, handle: &ManagedTorrentHandle) {
         if let Some(p) = self.persistence.as_ref()
             && let Err(e) = p.update_metadata(handle.id(), handle).await
         {
