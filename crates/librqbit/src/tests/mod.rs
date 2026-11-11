@@ -7,5 +7,6 @@ mod e2e_unselected_files;
 mod e2e_v2;
 mod e2e_v2_hashes;
 mod fake_peer;
+mod interop;
 pub mod test_util;
 pub(crate) mod v2_torrent;
