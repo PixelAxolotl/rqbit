@@ -347,6 +347,19 @@ impl Api {
         Ok(Default::default())
     }
 
+    pub async fn api_torrent_action_update_file_priorities(
+        &self,
+        idx: TorrentIdOrHash,
+        order: &[usize],
+    ) -> Result<EmptyJsonResponse> {
+        let handle = self.mgr_handle(idx)?;
+        self.session
+            .update_file_priorities(&handle, order)
+            .await
+            .context("error updating file_priorities")?;
+        Ok(Default::default())
+    }
+
     pub fn api_set_rust_log(&self, new_value: String) -> Result<EmptyJsonResponse> {
         let tx = self
             .rust_log_reload_tx

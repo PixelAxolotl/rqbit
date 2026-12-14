@@ -414,7 +414,10 @@ mod tests {
     use std::collections::HashSet;
 
     use crate::{
-        bitv::BitV, chunk_tracker::HaveNeededSelected, file_info::FileInfo, type_aliases::BF,
+        bitv::BitV,
+        chunk_tracker::HaveNeededSelected,
+        file_info::FileInfo,
+        type_aliases::{BF, FileInfos, FilePriorities},
     };
 
     use super::{ChunkTracker, compute_chunk_have_status};
@@ -712,5 +715,42 @@ mod tests {
             !ct.queue_pieces[0],
             "a piece we have is still queued, so a second peer will download it again"
         );
+    }
+
+    #[test]
+    fn test_file_priorities_order_queued_pieces() {
+        let piece_len = CHUNK_SIZE * 2;
+        let l = Lengths::new(piece_len as u64 * 3, piece_len).unwrap();
+        assert_eq!(l.total_pieces(), 3);
+        let files: FileInfos = (0..3)
+            .map(|i| FileInfo {
+                relative_filename: i.to_string().into(),
+                offset_in_torrent: i as u64 * piece_len as u64,
+                piece_range: i as u32..i as u32 + 1,
+                len: piece_len as u64,
+                attrs: Default::default(),
+            })
+            .collect();
+        let bf_len = l.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        selected.get_mut(0..3).unwrap().fill(true);
+        let ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
+
+        // Queued pieces follow the caller order, earliest first.
+        let order: FilePriorities = vec![2, 0, 1];
+        let pieces: Vec<usize> = ct
+            .iter_queued_pieces(&order, &files)
+            .map(|p| p.get_usize())
+            .collect();
+        assert_eq!(pieces, vec![2, 0, 1]);
+
+        // Default order is the natural file order.
+        let natural: FilePriorities = vec![0, 1, 2];
+        let pieces: Vec<usize> = ct
+            .iter_queued_pieces(&natural, &files)
+            .map(|p| p.get_usize())
+            .collect();
+        assert_eq!(pieces, vec![0, 1, 2]);
     }
 }

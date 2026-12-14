@@ -29,6 +29,8 @@ pub struct SerializedTorrent {
     trackers: HashSet<String>,
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
+    // JSON store only; the postgres store doesn't persist this yet.
+    file_priorities: Option<Vec<usize>>,
     is_paused: bool,
 }
 
@@ -58,6 +60,7 @@ impl SerializedTorrent {
                     .to_owned(),
             ),
             only_files: self.only_files,
+            file_priorities: self.file_priorities,
             overwrite: true,
             ..Default::default()
         };

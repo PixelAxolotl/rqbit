@@ -229,6 +229,7 @@ impl TorrentStateLive {
         paused: TorrentStatePaused,
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
         cancellation_token: CancellationToken,
+        file_priorities: Option<Vec<usize>>,
     ) -> anyhow::Result<Arc<Self>> {
         let (peer_queue_tx, peer_queue_rx) = unbounded_channel();
         let session = paused
@@ -243,18 +244,41 @@ impl TorrentStateLive {
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        // TODO: make it configurable
-        let file_priorities = {
-            let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
-            // sort by filename, cause many torrents have random sort order.
-            pri.sort_unstable_by_key(|id| {
-                paused
-                    .metadata
-                    .file_infos
-                    .get(*id)
-                    .map(|fi| fi.relative_filename.as_path())
-            });
-            pri
+        // Caller-supplied download order wins and is kept verbatim. Otherwise sort
+        // by filename, cause many torrents have random sort order. Ids missing
+        // from a caller order fall back to filename order at the end.
+        let file_priorities = match file_priorities {
+            Some(order) => {
+                let n = paused.metadata.file_infos.len();
+                let mut seen = vec![false; n];
+                let mut pri: Vec<usize> = order
+                    .into_iter()
+                    .filter(|id| *id < n)
+                    .filter(|id| !std::mem::replace(&mut seen[*id], true))
+                    .collect();
+                let mut rest: Vec<usize> = (0..n).filter(|id| !seen[*id]).collect();
+                rest.sort_unstable_by_key(|id| {
+                    paused
+                        .metadata
+                        .file_infos
+                        .get(*id)
+                        .map(|fi| fi.relative_filename.as_path())
+                });
+                pri.extend(rest);
+                pri
+            }
+            None => {
+                let mut pri =
+                    (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
+                pri.sort_unstable_by_key(|id| {
+                    paused
+                        .metadata
+                        .file_infos
+                        .get(*id)
+                        .map(|fi| fi.relative_filename.as_path())
+                });
+                pri
+            }
         };
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
@@ -809,8 +833,18 @@ impl TorrentStateLive {
         Err(res)
     }
 
-    pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
-        let hns = self
+    pub(crate) fn update_file_priorities(&self, order: &[usize]) -> anyhow::Result<()> {
+        let n = self.metadata.file_infos.len();
+        for id in order.iter().copied() {
+            if id >= n {
+                anyhow::bail!("file_priorities contains invalid value {id}")
+            }
+        }
+        self.lock_write("update_file_priorities").file_priorities = order.to_vec();
+        Ok(())
+    }
+
+    pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {        let hns = self
             .lock_write("update_only_files")
             .get_pieces_mut()?
             .update_only_files(&self.metadata.file_infos, only_files)?;

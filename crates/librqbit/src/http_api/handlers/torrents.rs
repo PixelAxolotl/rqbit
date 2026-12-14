@@ -253,6 +253,23 @@ pub async fn h_torrent_action_update_only_files(
         .map(axum::Json)
 }
 
+#[derive(Deserialize)]
+pub struct UpdateFilePrioritiesRequest {
+    file_priorities: Vec<usize>,
+}
+
+pub async fn h_torrent_action_update_file_priorities(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+    axum::Json(req): axum::Json<UpdateFilePrioritiesRequest>,
+) -> Result<impl IntoResponse> {
+    state
+        .api
+        .api_torrent_action_update_file_priorities(idx, &req.file_priorities)
+        .await
+        .map(axum::Json)
+}
+
 pub async fn h_session_stats(State(state): State<ApiState>) -> impl IntoResponse {
     axum::Json(state.api.api_session_stats())
 }

@@ -257,6 +257,9 @@ pub struct AddTorrentOptions {
     /// An explicit list of file IDs to download.
     /// To see the file indices, run with "list_only".
     pub only_files: Option<Vec<usize>>,
+    /// Download order override: file IDs earliest-first. When set, replaces the
+    /// default filename-sorted order. Must be a permutation of all file IDs.
+    pub file_priorities: Option<Vec<usize>>,
     /// Allow writing on top of existing files, including when resuming a torrent.
     /// You probably want to set it, however for safety it's not default.
     ///
@@ -1397,6 +1400,7 @@ impl Session {
                     paused: opts.paused,
                     state: ManagedTorrentState::Initializing(initializing),
                     only_files,
+                    file_priorities: opts.file_priorities.clone(),
                 }),
                 state_change_notify: Notify::new(),
                 shared: minfo,
@@ -1640,6 +1644,16 @@ impl Session {
         only_files: &HashSet<usize>,
     ) -> anyhow::Result<()> {
         handle.update_only_files(only_files)?;
+        self.try_update_persistence_metadata(handle).await;
+        Ok(())
+    }
+
+    pub async fn update_file_priorities(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        order: &[usize],
+    ) -> anyhow::Result<()> {
+        handle.update_file_priorities(order)?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
