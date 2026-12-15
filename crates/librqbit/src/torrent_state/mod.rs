@@ -282,6 +282,21 @@ impl ManagedTorrent {
         }
     }
 
+    /// Have-bitfield snapshot: one entry per piece plus the default piece
+    /// length in bytes. Returns an error while the torrent has no chunk
+    /// tracker (initializing, or metadata not resolved yet).
+    pub fn have_pieces_snapshot(&self) -> anyhow::Result<(Vec<bool>, u32)> {
+        self.with_chunk_tracker(|chunks| {
+            let have = chunks
+                .get_have_pieces()
+                .as_slice()
+                .iter()
+                .map(|b| *b)
+                .collect();
+            (have, chunks.get_lengths().default_piece_length())
+        })
+    }
+
     /// Get the live state if the torrent is live.
     pub fn live(&self) -> Option<Arc<TorrentStateLive>> {
         let g = self.locked.read();
