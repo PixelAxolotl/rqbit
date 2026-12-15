@@ -1447,26 +1447,26 @@ impl Session {
     pub async fn delete(&self, id: TorrentIdOrHash, delete_files: bool) -> anyhow::Result<()> {
         let id = match id {
             TorrentIdOrHash::Id(id) => id,
-            TorrentIdOrHash::Hash(h) => self
-                .db
-                .read()
-                .torrents
-                .values()
-                .find_map(|v| {
+            TorrentIdOrHash::Hash(h) => {
+                // Deleting a torrent that is already gone is a no-op success:
+                // callers treat a missing torrent as "already removed", so a
+                // stale handle can never strand the caller-side job record.
+                let Some(id) = self.db.read().torrents.values().find_map(|v| {
                     if v.info_hash() == h {
                         Some(v.id())
                     } else {
                         None
                     }
-                })
-                .context("no such torrent in db")?,
+                }) else {
+                    return Ok(());
+                };
+                id
+            }
         };
-        let removed = self
-            .db
-            .write()
-            .torrents
-            .remove(&id)
-            .with_context(|| format!("torrent with id {id} did not exist"))?;
+        let Some(removed) = self.db.write().torrents.remove(&id) else {
+            // Raced away between lookup and removal: still gone, still fine.
+            return Ok(());
+        };
 
         if let Err(e) = removed.pause() {
             debug!("error pausing torrent before deletion: {e:#}")
