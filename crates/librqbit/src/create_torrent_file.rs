@@ -19,6 +19,8 @@ pub struct CreateTorrentOptions<'a> {
     pub name: Option<&'a str>,
     pub trackers: Vec<String>,
     pub piece_length: Option<u32>,
+    /// Mark the torrent private (BEP 27): peers come from trackers only.
+    pub private: bool,
 }
 
 fn walk_dir_find_paths(dir: &Path, out: &mut Vec<Cow<'_, Path>>) -> anyhow::Result<()> {
@@ -172,7 +174,7 @@ async fn create_torrent_raw<'a>(
             attr: None,
             sha1: None,
             symlink_path: None,
-            private: false,
+            private: options.private,
         },
         output_folder,
     })

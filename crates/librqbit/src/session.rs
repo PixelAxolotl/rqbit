@@ -137,6 +137,9 @@ pub struct Session {
     // Limits and throttling
     pub(crate) concurrent_initialize_semaphore: Arc<tokio::sync::Semaphore>,
     pub ratelimits: Limits,
+    /// Fetch pieces in order (default). When off, each peer starts from a
+    /// random point in the queue, which spreads requests across the swarm.
+    sequential: std::sync::atomic::AtomicBool,
 
     pub blocklist: IpRanges,
     pub allowlist: Option<IpRanges>,
@@ -570,6 +573,18 @@ impl Session {
         Self::new_with_opts(default_output_folder, SessionOptions::default())
     }
 
+    /// Choose the piece order for all torrents: in order (true, the default)
+    /// or from random starting points (false). Applies to pieces picked from
+    /// now on.
+    pub fn set_sequential(&self, sequential: bool) {
+        self.sequential
+            .store(sequential, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn sequential(&self) -> bool {
+        self.sequential.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn cancellation_token(&self) -> &CancellationToken {
         &self.cancellation_token
     }
@@ -819,6 +834,7 @@ impl Session {
                 )),
                 udp_tracker_client,
                 ratelimits: Limits::new(opts.ratelimits),
+                sequential: std::sync::atomic::AtomicBool::new(true),
                 ipv4_only: opts.ipv4_only,
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,

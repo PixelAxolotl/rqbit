@@ -79,6 +79,9 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    /// Pick queued pieces in order (true) or from a random point in the
+    /// queue (false).
+    sequential: bool,
 }
 
 impl PieceTracker {
@@ -89,7 +92,13 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            sequential: true,
         }
+    }
+
+    /// Choose between in-order and random-start piece selection.
+    pub fn set_sequential(&mut self, sequential: bool) {
+        self.sequential = sequential;
     }
 
     /// Read-only access to the underlying ChunkTracker.
@@ -144,10 +153,17 @@ impl PieceTracker {
 
         // Then check naturally ordered queued pieces
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
-        let queued: Vec<_> = self
+        let mut queued: Vec<_> = self
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
             .collect();
+        if !self.sequential && queued.len() > 1 {
+            // Start somewhere else in the queue; peers then fetch different
+            // regions instead of all converging on the same next piece.
+            use rand::RngExt;
+            let start = rand::rng().random_range(0..queued.len());
+            queued.rotate_left(start);
+        }
 
         for piece in queued {
             if (req.peer_has_piece)(piece) {
@@ -371,6 +387,33 @@ mod tests {
 
     fn make_default_file_priorities(file_infos: &FileInfos) -> FilePriorities {
         (0..file_infos.len()).collect()
+    }
+
+    fn first_reserved(sequential: bool) -> u32 {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(40));
+        tracker.set_sequential(sequential);
+        let file_infos = make_test_file_infos(40);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        match tracker.acquire_piece(AcquireRequest {
+            peer: peer(1),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        }) {
+            AcquireResult::Reserved(p) => p.get(),
+            other => panic!("expected Reserved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_sequential_is_stable_and_non_sequential_varies() {
+        let first = first_reserved(true);
+        assert!((0..20).all(|_| first_reserved(true) == first));
+        let picks: HashSet<u32> = (0..60).map(|_| first_reserved(false)).collect();
+        assert!(picks.len() > 3, "random start should vary, got {picks:?}");
     }
 
     #[test]

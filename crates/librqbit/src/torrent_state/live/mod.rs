@@ -1480,6 +1480,9 @@ impl PeerHandler {
                     ..
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
+                if let Some(session) = self.state.torrent().session.upgrade() {
+                    pieces.set_sequential(session.sequential());
+                }
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),

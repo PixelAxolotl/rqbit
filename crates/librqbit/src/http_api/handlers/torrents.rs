@@ -406,6 +406,7 @@ pub async fn h_create_torrent(
         name: opts.name.as_deref(),
         trackers: opts.trackers,
         piece_length: None,
+        ..Default::default()
     };
 
     let (torrent, handle) = state
