@@ -45,6 +45,8 @@ pub mod api;
 mod api_error;
 mod bitv;
 mod bitv_factory;
+pub use bitv::BitV;
+pub use bitv_factory::{BitVFactory, DirBitVFactory};
 mod chunk_tracker;
 mod create_torrent_file;
 mod dht_utils;

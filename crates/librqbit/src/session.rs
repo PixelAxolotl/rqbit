@@ -444,6 +444,10 @@ pub struct SessionOptions {
     /// all remembered torrents will continue where they left off.
     pub persistence: Option<SessionPersistenceConfig>,
 
+    /// Custom store for the have-pieces bitfield (fastresume) without session
+    /// persistence. Used only when `persistence` is None.
+    pub bitv_factory: Option<Arc<dyn BitVFactory>>,
+
     /// The peer ID to use. If not specified, a random one will be generated.
     pub peer_id: Option<Id20>,
 
@@ -499,6 +503,7 @@ impl Default for SessionOptions {
             disable_trackers: false,
             fastresume: false,
             persistence: None,
+            bitv_factory: None,
             peer_id: None,
             listen: None,
             connect: None,
@@ -686,7 +691,10 @@ impl Session {
                         let p = Arc::new(PostgresSessionStorage::new(connection_string).await?);
                         make_result!(p)
                     }
-                    None => Ok((None, Arc::new(NonPersistentBitVFactory {}))),
+                    None => match &opts.bitv_factory {
+                        Some(f) => Ok((None, f.clone())),
+                        None => Ok((None, Arc::new(NonPersistentBitVFactory {}))),
+                    },
                 }
             }
 
