@@ -217,6 +217,12 @@ pub struct TorrentStateLive {
 }
 
 impl TorrentStateLive {
+    /// This torrent's own speed limits, applied on top of the session-wide
+    /// ones. Apps use it to implement per-torrent caps and shared groups.
+    pub fn ratelimits(&self) -> &Limits {
+        &self.ratelimits
+    }
+
     fn max_request_window(&self) -> usize {
         self.shared
             .options
