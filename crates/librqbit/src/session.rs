@@ -140,6 +140,8 @@ pub struct Session {
     /// Fetch pieces in order (default). When off, each peer starts from a
     /// random point in the queue, which spreads requests across the swarm.
     sequential: std::sync::atomic::AtomicBool,
+    /// Super-seeding (BEP 16) for connections made from now on.
+    super_seed: std::sync::atomic::AtomicBool,
 
     pub blocklist: IpRanges,
     pub allowlist: Option<IpRanges>,
@@ -581,6 +583,17 @@ impl Session {
             .store(sequential, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Offer pieces to peers one at a time while seeding (BEP 16). Applies
+    /// to peers that connect after the change.
+    pub fn set_super_seed(&self, on: bool) {
+        self.super_seed
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn super_seed(&self) -> bool {
+        self.super_seed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn sequential(&self) -> bool {
         self.sequential.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -835,6 +848,7 @@ impl Session {
                 udp_tracker_client,
                 ratelimits: Limits::new(opts.ratelimits),
                 sequential: std::sync::atomic::AtomicBool::new(true),
+                super_seed: std::sync::atomic::AtomicBool::new(false),
                 ipv4_only: opts.ipv4_only,
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,

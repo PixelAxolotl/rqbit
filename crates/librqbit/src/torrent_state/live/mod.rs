@@ -42,6 +42,7 @@
 pub mod peer;
 pub mod peers;
 pub mod stats;
+mod superseed;
 
 use std::{
     borrow::Cow,
@@ -214,6 +215,8 @@ pub struct TorrentStateLive {
         ChunkInfo,
     )>,
     ratelimits: Limits,
+    /// BEP 16 bookkeeping, created on first use while seeding.
+    superseed: Mutex<Option<superseed::SuperSeed<PeerHandle>>>,
 }
 
 impl TorrentStateLive {
@@ -221,6 +224,70 @@ impl TorrentStateLive {
     /// ones. Apps use it to implement per-torrent caps and shared groups.
     pub fn ratelimits(&self) -> &Limits {
         &self.ratelimits
+    }
+
+    /// Super-seeding applies while we hold every piece and the session asks
+    /// for it.
+    fn superseed_active(&self) -> bool {
+        !self.shared.options.disable_upload()
+            && self.is_finished()
+            && self
+                .torrent()
+                .session
+                .upgrade()
+                .is_some_and(|s| s.super_seed())
+    }
+
+    fn send_have(&self, peer: PeerHandle, piece: u32) {
+        self.peers.with_live_mut(peer, "superseed_offer", |live| {
+            let _ = live.tx.send(WriterRequest::Message(Message::Have(piece)));
+        });
+    }
+
+    /// A peer connected while super-seeding: remember it and offer it one
+    /// piece. `has` is empty until its bitfield arrives.
+    fn superseed_peer_connected(&self, peer: PeerHandle) {
+        let pieces = self.lengths.total_pieces() as usize;
+        let offer = {
+            let mut g = self.superseed.lock();
+            let ss = g.get_or_insert_with(|| superseed::SuperSeed::new(pieces));
+            ss.peer_connected(peer, Vec::new(), Instant::now())
+        };
+        if let Some(piece) = offer {
+            self.send_have(peer, piece);
+        }
+    }
+
+    fn superseed_peer_has(&self, peer: PeerHandle, piece: u32) {
+        let offers = match self.superseed.lock().as_mut() {
+            Some(ss) => ss.peer_has(peer, piece, Instant::now()),
+            None => return,
+        };
+        for (to, piece) in offers {
+            self.send_have(to, piece);
+        }
+    }
+
+    fn superseed_peer_bitfield(&self, peer: PeerHandle, has: Vec<bool>) {
+        if let Some(ss) = self.superseed.lock().as_mut() {
+            ss.peer_bitfield(peer, has);
+        }
+    }
+
+    fn superseed_peer_gone(&self, peer: PeerHandle) {
+        if let Some(ss) = self.superseed.lock().as_mut() {
+            ss.peer_gone(peer);
+        }
+    }
+
+    fn superseed_expire(&self) {
+        let offers = match self.superseed.lock().as_mut() {
+            Some(ss) => ss.expire(Instant::now()),
+            None => return,
+        };
+        for (to, piece) in offers {
+            self.send_have(to, piece);
+        }
     }
 
     fn max_request_window(&self) -> usize {
@@ -333,6 +400,7 @@ impl TorrentStateLive {
                 .collect(),
             ratelimit_upload_tx,
             ratelimits,
+            superseed: Mutex::new(None),
         });
 
         state.spawn(
@@ -369,6 +437,23 @@ impl TorrentStateLive {
             debug_span!(parent: state.shared.span.clone(), "peer_adder"),
             format!("[{}]peer_adder", state.shared.id),
             state.clone().task_peer_adder(peer_queue_rx),
+        );
+
+        state.spawn(
+            debug_span!(parent: state.shared.span.clone(), "superseed_expiry"),
+            format!("[{}]superseed_expiry", state.shared.id),
+            {
+                let state = Arc::downgrade(&state);
+                async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        let Some(state) = state.upgrade() else {
+                            return Ok(());
+                        };
+                        state.superseed_expire();
+                    }
+                }
+            },
         );
 
         state.spawn(
@@ -1266,10 +1351,19 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             return false;
         }
 
+        // Super-seeding: show nothing now and offer pieces one by one.
+        if self.state.superseed_active() {
+            self.state.superseed_peer_connected(self.addr);
+            return false;
+        }
+
         self.state.get_approx_have_bytes() > 0
     }
 
     fn should_transmit_have(&self, _id: ValidPieceIndex) -> bool {
+        if self.state.superseed_active() {
+            return false;
+        }
         // Announce every completed piece, also one the peer's bitfield already claims. Leaving
         // such HAVEs out makes us look like a peer that doesn't report its progress, which
         // anti-leech tools (e.g. PeerBanHelper's ProgressCheatBlocker) take as a cheating
@@ -1300,6 +1394,7 @@ impl PeerHandler {
     fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
         let peers = &self.state.peers;
         let handle = self.addr;
+        self.state.superseed_peer_gone(handle);
         let mut pe = match peers.states.get_mut(&handle) {
             Some(peer) => TimedExistence::new(peer, "on_peer_died"),
             None => {
@@ -1599,6 +1694,7 @@ impl PeerHandler {
                     debug!("peer has full torrent");
                 }
             });
+        self.state.superseed_peer_has(self.addr, have);
         self.on_bitfield_notify.notify_waiters();
     }
 
@@ -1617,6 +1713,13 @@ impl PeerHandler {
         {
             debug!("peer has full torrent");
         }
+        self.state.superseed_peer_bitfield(
+            self.addr,
+            bf.iter()
+                .by_vals()
+                .take(self.state.lengths.total_pieces() as usize)
+                .collect(),
+        );
         self.state
             .peers
             .update_bitfield(self.addr, bf, self.state.lengths.total_pieces() as usize);
