@@ -224,12 +224,52 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
-            "connecting",
-            connect_timeout,
-            self.connector.connect(self.addr),
-        )
-        .await?;
+        let policy = self.connector.encryption();
+        let mut try_encrypted = matches!(
+            policy,
+            crate::mse::EncryptionPolicy::Prefer | crate::mse::EncryptionPolicy::Require
+        );
+        let (ckind, mut read, mut write): (_, BoxAsyncReadVectored, BoxAsyncWrite) = loop {
+            let (ckind, read, write) = with_timeout(
+                "connecting",
+                connect_timeout,
+                self.connector.connect(self.addr),
+            )
+            .await?;
+            if !try_encrypted {
+                break (ckind, read, write);
+            }
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(15),
+                crate::mse::initiate(
+                    read,
+                    write,
+                    &self.info_hash.0,
+                    policy != crate::mse::EncryptionPolicy::Require,
+                ),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(((r, w), _rc4))) => {
+                    use crate::vectored_traits::AsyncReadVectoredIntoCompat as _;
+                    break (ckind, Box::new(r.into_vectored_compat()), Box::new(w));
+                }
+                other => {
+                    if policy == crate::mse::EncryptionPolicy::Require {
+                        return Err(Error::Anyhow(anyhow::anyhow!(
+                            "encrypted handshake with {} failed: {}",
+                            self.addr,
+                            match other {
+                                Ok(Err(e)) => e.to_string(),
+                                _ => "timed out".to_string(),
+                            }
+                        )));
+                    }
+                    // Prefer: this peer does not do MSE; reconnect and go plain.
+                    try_encrypted = false;
+                }
+            }
+        };
 
         async move {
             self.handler.on_connected(now.elapsed());

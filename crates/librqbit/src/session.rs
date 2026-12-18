@@ -585,6 +585,15 @@ impl Session {
 
     /// Offer pieces to peers one at a time while seeding (BEP 16). Applies
     /// to peers that connect after the change.
+    /// Peer-wire encryption policy for new connections.
+    pub fn set_encryption(&self, p: crate::mse::EncryptionPolicy) {
+        self.connector.set_encryption(p);
+    }
+
+    pub fn encryption(&self) -> crate::mse::EncryptionPolicy {
+        self.connector.encryption()
+    }
+
     pub fn set_super_seed(&self, on: bool) {
         self.super_seed
             .store(on, std::sync::atomic::Ordering::Relaxed);
@@ -953,7 +962,7 @@ impl Session {
         self: Arc<Self>,
         addr: SocketAddr,
         kind: ConnectionKind,
-        mut reader: BoxAsyncReadVectored,
+        reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
         let rwtimeout = self
@@ -976,6 +985,48 @@ impl Session {
                 .fetch_add(1, Ordering::Relaxed);
             bail!("Incoming ip {incoming_ip} is not in allowlist");
         }
+
+        let policy = self.connector.encryption();
+        let (mut reader, writer): (BoxAsyncReadVectored, BoxAsyncWrite) =
+            if policy == crate::mse::EncryptionPolicy::Disabled {
+                (reader, writer)
+            } else {
+                match crate::mse::sniff(reader)
+                    .await
+                    .context("error reading first byte")?
+                {
+                    crate::mse::Sniffed::Plain(r) => {
+                        if policy == crate::mse::EncryptionPolicy::Require {
+                            bail!("plaintext peer refused: encryption is required");
+                        }
+                        (Box::new(r), writer)
+                    }
+                    crate::mse::Sniffed::Other(first, r) => {
+                        let hashes: Vec<[u8; 20]> = self
+                            .db
+                            .read()
+                            .torrents
+                            .values()
+                            .map(|t| t.info_hash().0)
+                            .collect();
+                        let ((r, w), _ih, _rc4) = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            crate::mse::respond(
+                                r,
+                                writer,
+                                vec![first],
+                                &hashes,
+                                policy == crate::mse::EncryptionPolicy::Require,
+                            ),
+                        )
+                        .await
+                        .context("encryption handshake timed out")?
+                        .context("encryption handshake failed")?;
+                        use crate::vectored_traits::AsyncReadVectoredIntoCompat as _;
+                        (Box::new(r.into_vectored_compat()), Box::new(w))
+                    }
+                }
+            };
 
         let mut read_buf = ReadBuf::new();
         let h = read_buf
