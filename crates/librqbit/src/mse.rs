@@ -220,7 +220,8 @@ impl Rc4 {
             self.i = self.i.wrapping_add(1);
             self.j = self.j.wrapping_add(self.s[self.i as usize]);
             self.s.swap(self.i as usize, self.j as usize);
-            let k = self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
+            let k =
+                self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
             *byte ^= k;
         }
     }
@@ -611,7 +612,9 @@ where
     } else if provide & PROVIDE_PLAIN != 0 && !require_rc4 {
         false
     } else {
-        return Err(invalid("encryption handshake: no acceptable method offered"));
+        return Err(invalid(
+            "encryption handshake: no acceptable method offered",
+        ));
     };
     let mut reply = Vec::new();
     reply.extend_from_slice(&[0u8; 8]);
@@ -755,13 +758,19 @@ mod tests {
         allow_plain: bool,
         require_rc4: bool,
         known: Vec<[u8; 20]>,
-    ) -> (io::Result<bool>, io::Result<([u8; 20], bool)>, Vec<u8>, Vec<u8>) {
+    ) -> (
+        io::Result<bool>,
+        io::Result<([u8; 20], bool)>,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
         let (a, b) = tokio::io::duplex(64 * 1024);
         let (ar, aw) = tokio::io::split(a);
         let (br, bw) = tokio::io::split(b);
         let client = async move {
             let ((mut r, mut w), rc4) = initiate(ar, aw, &IH, allow_plain).await?;
-            w.write_all(b"\x13BitTorrent protocol hello from client").await?;
+            w.write_all(b"\x13BitTorrent protocol hello from client")
+                .await?;
             w.flush().await?;
             let mut back = vec![0u8; 13];
             r.read_exact(&mut back).await?;

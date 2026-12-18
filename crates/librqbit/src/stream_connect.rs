@@ -140,11 +140,14 @@ pub(crate) struct StreamConnector {
 
 impl StreamConnector {
     pub fn encryption(&self) -> crate::mse::EncryptionPolicy {
-        crate::mse::EncryptionPolicy::from_u8(self.encryption.load(std::sync::atomic::Ordering::Relaxed))
+        crate::mse::EncryptionPolicy::from_u8(
+            self.encryption.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub fn set_encryption(&self, p: crate::mse::EncryptionPolicy) {
-        self.encryption.store(p.to_u8(), std::sync::atomic::Ordering::Relaxed);
+        self.encryption
+            .store(p.to_u8(), std::sync::atomic::Ordering::Relaxed);
     }
 
     pub async fn new(config: StreamConnectorArgs) -> anyhow::Result<Self> {
@@ -169,7 +172,9 @@ impl StreamConnector {
             bind_device: config.bind_device,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
-            encryption: std::sync::atomic::AtomicU8::new(crate::mse::EncryptionPolicy::Allow.to_u8()),
+            encryption: std::sync::atomic::AtomicU8::new(
+                crate::mse::EncryptionPolicy::Allow.to_u8(),
+            ),
         })
     }
 

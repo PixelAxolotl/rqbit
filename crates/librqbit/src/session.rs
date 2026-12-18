@@ -142,6 +142,10 @@ pub struct Session {
     sequential: std::sync::atomic::AtomicBool,
     /// Super-seeding (BEP 16) for connections made from now on.
     super_seed: std::sync::atomic::AtomicBool,
+    /// Fetch from web seeds (BEP 19) when a torrent has any.
+    web_seeds_on: std::sync::atomic::AtomicBool,
+    /// Web seed URLs per torrent, supplied by the embedding app.
+    web_seeds: parking_lot::RwLock<std::collections::HashMap<Id20, Vec<String>>>,
 
     pub blocklist: IpRanges,
     pub allowlist: Option<IpRanges>,
@@ -594,6 +598,33 @@ impl Session {
         self.connector.encryption()
     }
 
+    pub fn set_web_seeds_enabled(&self, on: bool) {
+        self.web_seeds_on
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn web_seeds_enabled(&self) -> bool {
+        self.web_seeds_on.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Register HTTP(S) web seed URLs for a torrent. Replaces earlier ones.
+    pub fn set_web_seeds(&self, info_hash: Id20, urls: Vec<String>) {
+        let mut g = self.web_seeds.write();
+        if urls.is_empty() {
+            g.remove(&info_hash);
+        } else {
+            g.insert(info_hash, urls);
+        }
+    }
+
+    pub fn web_seeds_for(&self, info_hash: &Id20) -> Vec<String> {
+        self.web_seeds
+            .read()
+            .get(info_hash)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn set_super_seed(&self, on: bool) {
         self.super_seed
             .store(on, std::sync::atomic::Ordering::Relaxed);
@@ -858,6 +889,8 @@ impl Session {
                 ratelimits: Limits::new(opts.ratelimits),
                 sequential: std::sync::atomic::AtomicBool::new(true),
                 super_seed: std::sync::atomic::AtomicBool::new(false),
+                web_seeds_on: std::sync::atomic::AtomicBool::new(true),
+                web_seeds: Default::default(),
                 ipv4_only: opts.ipv4_only,
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,
