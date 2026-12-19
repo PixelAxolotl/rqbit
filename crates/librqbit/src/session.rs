@@ -48,7 +48,7 @@ use bytes::Bytes;
 use clone_to_owned::CloneToOwned;
 use dht::{Dht, DhtBuilder, DhtConfig, DhtPersistenceConfig, Id20, PersistentDht, dht_listen_addr};
 use futures::{
-    FutureExt, Stream, StreamExt, TryFutureExt,
+    FutureExt, Stream, StreamExt,
     future::BoxFuture,
     stream::{BoxStream, FuturesUnordered},
 };
@@ -777,6 +777,10 @@ impl Session {
                 .context("error initializing session persistence store")?;
 
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
+            let http_proxy_url = opts
+                .connect
+                .as_ref()
+                .and_then(|s| s.http_proxy_url.as_ref().or(s.proxy_url.as_ref()));
             let proxy_config = match proxy_url {
                 Some(pu) => Some(
                     SocksProxyConfig::parse(pu)
@@ -790,9 +794,9 @@ impl Session {
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
             let reqwest_client = {
-                let builder = if let Some(proxy_url) = proxy_url {
-                    let proxy = reqwest::Proxy::all(proxy_url)
-                        .context("error creating socks5 proxy for HTTP")?;
+                let builder = if let Some(proxy_url) = http_proxy_url {
+                    let proxy =
+                        reqwest::Proxy::all(proxy_url).context("error creating proxy for HTTP")?;
                     reqwest::Client::builder().proxy(proxy)
                 } else {
                     #[allow(unused_mut)]
@@ -1109,38 +1113,47 @@ impl Session {
         drop(self);
 
         loop {
-            tokio::select! {
-                r = l.accept(), if futs.len() < max_pending_incoming_handshake_checks => {
-                    match r {
-                        Ok((addr, (read, write))) => {
-                            trace!("accepted connection from {addr}");
-                            let session = session.upgrade().context("session is dead")?;
-                            let span = debug_span!(parent: session.rs(), "incoming", addr=%addr);
-                            futs.push(
-                                session.check_incoming_connection(addr, A::KIND, Box::new(read), Box::new(write))
-                                    .map_err(|e| {
-                                        debug!("error checking incoming connection: {e:#}");
-                                        e
-                                    })
-                                    .instrument(span)
-                            );
-                        }
-                        Err(e) => {
-                            warn!("error accepting: {e:#}");
-                            // Whatever is the reason, ensure we are not stuck trying to
-                            // accept indefinitely.
-                            tokio::time::sleep(Duration::from_secs(10)).await;
-                            continue
-                        }
-                    }
-                },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
-                    let (addr, kind) = (checked.addr, checked.kind);
-                    if let Err(e) = live.add_incoming_peer(checked) {
-                        warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
-                    }
-                },
-                else => continue,
+            let accepted = tokio::select! {
+                a = l.accept(), if futs.len() < max_pending_incoming_handshake_checks => a,
+                _ = futs.next(), if !futs.is_empty() => continue,
+            };
+            match accepted {
+                Ok((addr, (read, write))) => {
+                    trace!("accepted connection from {addr}");
+                    let session = session.upgrade().context("session is dead")?;
+                    let span = debug_span!(parent: session.rs(), "incoming", %addr);
+                    futs.push(
+                        session
+                            .check_incoming_connection(
+                                addr,
+                                A::KIND,
+                                Box::new(read),
+                                Box::new(write),
+                            )
+                            .map(|res| match res {
+                                Ok((live, checked)) => {
+                                    let (addr, kind) = (checked.addr, checked.kind);
+                                    if let Err(e) = live.add_incoming_peer(checked) {
+                                        warn!(
+                                            ?addr,
+                                            ?kind,
+                                            "error handing over incoming connection: {e:#}"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    debug!("error checking incoming connection: {e:#}");
+                                }
+                            })
+                            .instrument(span),
+                    );
+                }
+                Err(e) => {
+                    warn!("error accepting: {e:#}");
+                    // Whatever is the reason, ensure we are not stuck trying to
+                    // accept indefinitely.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
             }
         }
     }
@@ -1499,7 +1512,9 @@ impl Session {
                     output_folder,
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
-                    peer_limit: opts.peer_limit.or(self.peer_limit),
+                    peer_limit: std::sync::atomic::AtomicUsize::new(
+                        opts.peer_limit.or(self.peer_limit).unwrap_or(128),
+                    ),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },

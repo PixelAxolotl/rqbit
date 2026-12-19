@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -118,7 +118,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub output_folder: PathBuf,
     pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
-    pub peer_limit: Option<usize>,
+    pub peer_limit: AtomicUsize,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }
@@ -304,6 +304,22 @@ impl ManagedTorrent {
             ManagedTorrentState::Live(live) => Some(live.clone()),
             _ => None,
         }
+    }
+
+    /// Change the per-torrent peer cap, including for a running torrent.
+    pub fn set_peer_limit(&self, limit: usize) {
+        self.shared
+            .options
+            .peer_limit
+            .store(limit, Ordering::SeqCst);
+        if let Some(live) = self.live() {
+            live.set_peer_limit(limit);
+        }
+    }
+
+    /// Current per-torrent peer cap.
+    pub fn peer_limit(&self) -> usize {
+        self.shared.options.peer_limit.load(Ordering::SeqCst)
     }
 
     // Get live torrent but wait a bit until it's initialized if it is

@@ -79,8 +79,9 @@ use peer_binary_protocol::{
     },
 };
 use tokio::sync::{
-    Notify, OwnedSemaphorePermit, Semaphore,
+    Notify,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    watch,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, debug_span, info, trace, warn};
@@ -194,7 +195,7 @@ pub struct TorrentStateLive {
     lengths: Lengths,
 
     // Limits how many active (occupying network resources) peers there are at a moment in time.
-    peer_semaphore: Arc<Semaphore>,
+    peer_limiter: Arc<PeerLimiter>,
 
     // The queue for peer manager to connect to them.
     peer_queue_tx: UnboundedSender<SocketAddr>,
@@ -218,6 +219,96 @@ pub struct TorrentStateLive {
     ratelimits: Limits,
     /// BEP 16 bookkeeping, created on first use while seeding.
     superseed: Mutex<Option<superseed::SuperSeed<PeerHandle>>>,
+}
+
+/// Per-torrent peer cap that can change while the torrent is live. Acquire,
+/// release and resize share one mutex so live accounting cannot drift.
+struct PeerLimiter {
+    state: Mutex<PeerLimiterState>,
+    changed: watch::Sender<()>,
+}
+
+struct PeerLimiterState {
+    limit: usize,
+    live: usize,
+}
+
+impl PeerLimiter {
+    fn new(limit: usize) -> Arc<Self> {
+        let (changed, _) = watch::channel(());
+        Arc::new(Self {
+            state: Mutex::new(PeerLimiterState { limit, live: 0 }),
+            changed,
+        })
+    }
+
+    fn limit(&self) -> usize {
+        self.state.lock().limit
+    }
+
+    #[cfg(test)]
+    fn live(&self) -> usize {
+        self.state.lock().live
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let changed = {
+            let mut state = self.state.lock();
+            if state.limit == limit {
+                false
+            } else {
+                state.limit = limit;
+                true
+            }
+        };
+        if changed {
+            let _ = self.changed.send(());
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<PeerPermit> {
+        let mut state = self.state.lock();
+        if state.live >= state.limit {
+            return None;
+        }
+        state.live += 1;
+        drop(state);
+        Some(PeerPermit {
+            limiter: self.clone(),
+        })
+    }
+
+    async fn acquire(self: &Arc<Self>) -> Option<PeerPermit> {
+        loop {
+            let mut rx = self.changed.subscribe();
+            {
+                let mut state = self.state.lock();
+                if state.live < state.limit {
+                    state.live += 1;
+                    return Some(PeerPermit {
+                        limiter: self.clone(),
+                    });
+                }
+            }
+            if rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+}
+
+struct PeerPermit {
+    limiter: Arc<PeerLimiter>,
+}
+
+impl Drop for PeerPermit {
+    fn drop(&mut self) {
+        {
+            let mut state = self.limiter.state.lock();
+            state.live = state.live.saturating_sub(1);
+        }
+        let _ = self.limiter.changed.send(());
+    }
 }
 
 impl TorrentStateLive {
@@ -289,6 +380,14 @@ impl TorrentStateLive {
         for (to, piece) in offers {
             self.send_have(to, piece);
         }
+    }
+
+    pub fn set_peer_limit(&self, limit: usize) {
+        self.peer_limiter.set_limit(limit);
+    }
+
+    pub fn peer_limit(&self) -> usize {
+        self.peer_limiter.limit()
     }
 
     fn max_request_window(&self) -> usize {
@@ -383,9 +482,10 @@ impl TorrentStateLive {
                 ..Default::default()
             },
             lengths,
-            peer_semaphore: Arc::new(Semaphore::new(
-                paused.shared.options.peer_limit.unwrap_or(128),
-            )),
+            peer_limiter: {
+                let limit = paused.shared.options.peer_limit.load(Ordering::SeqCst);
+                PeerLimiter::new(limit)
+            },
             new_pieces_notify: Notify::new(),
             peer_queue_tx,
             finished_notify: Notify::new(),
@@ -494,9 +594,9 @@ impl TorrentStateLive {
     ) -> anyhow::Result<AddIncomingPeerResult> {
         use dashmap::mapref::entry::Entry;
         let (tx, rx) = unbounded_channel();
-        let permit = match self.peer_semaphore.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
+        let permit = match self.peer_limiter.try_acquire() {
+            Some(permit) => permit,
+            None => {
                 debug!("limit of live peers reached, dropping incoming peer");
                 self.peers.with_peer(checked_peer.addr, |p| {
                     atomic_inc(&p.stats.counters.incoming_connections);
@@ -598,7 +698,7 @@ impl TorrentStateLive {
         counters: Arc<AtomicPeerCounters>,
         tx: PeerTx,
         rx: PeerRx,
-        permit: OwnedSemaphorePermit,
+        permit: PeerPermit,
     ) -> crate::Result<()> {
         let handler = PeerHandler {
             addr: checked_peer.addr,
@@ -655,7 +755,7 @@ impl TorrentStateLive {
     async fn task_manage_outgoing_peer(
         self: Arc<Self>,
         addr: SocketAddr,
-        permit: OwnedSemaphorePermit,
+        permit: PeerPermit,
     ) -> crate::Result<()> {
         let state = self;
         let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
@@ -779,7 +879,9 @@ impl TorrentStateLive {
                 continue;
             }
 
-            let permit = state.peer_semaphore.clone().acquire_owned().await?;
+            let Some(permit) = state.peer_limiter.acquire().await else {
+                continue;
+            };
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
@@ -2090,4 +2192,91 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     }
 
     Some(client_name)
+}
+
+#[cfg(test)]
+mod peer_limiter_tests {
+    use super::*;
+
+    #[test]
+    fn try_acquire_stops_at_limit() {
+        let limiter = PeerLimiter::new(2);
+        let a = limiter.try_acquire().expect("first permit");
+        let b = limiter.try_acquire().expect("second permit");
+        assert!(limiter.try_acquire().is_none());
+        drop(a);
+        drop(b);
+    }
+
+    #[test]
+    fn raising_limit_grants_more_permits() {
+        let limiter = PeerLimiter::new(1);
+        let _held = limiter.try_acquire().expect("initial permit");
+        assert!(limiter.try_acquire().is_none());
+
+        limiter.set_limit(3);
+        let _b = limiter.try_acquire().expect("permit after raise");
+        let _c = limiter.try_acquire().expect("second permit after raise");
+        assert!(limiter.try_acquire().is_none());
+    }
+
+    #[test]
+    fn lowering_limit_blocks_new_permits_until_held_drain() {
+        let limiter = PeerLimiter::new(4);
+        let mut held: Vec<PeerPermit> = (0..4)
+            .map(|_| limiter.try_acquire().expect("initial permit"))
+            .collect();
+
+        limiter.set_limit(2);
+        assert_eq!(limiter.limit(), 2);
+        assert_eq!(limiter.live(), 4);
+        assert!(limiter.try_acquire().is_none());
+        drop(held.pop());
+        drop(held.pop());
+        assert_eq!(limiter.live(), 2);
+        assert!(limiter.try_acquire().is_none());
+        drop(held.pop());
+        assert!(limiter.try_acquire().is_some());
+    }
+
+    #[test]
+    fn other_process_drop_cannot_inflate_live_during_resize() {
+        let limiter = PeerLimiter::new(2);
+        let a = limiter.try_acquire().expect("first permit");
+        let b = limiter.try_acquire().expect("second permit");
+        limiter.set_limit(1);
+        assert!(limiter.try_acquire().is_none());
+        assert_eq!(limiter.live(), 2);
+        drop(a);
+        assert_eq!(limiter.live(), 1);
+        assert!(limiter.try_acquire().is_none());
+        drop(b);
+        assert_eq!(limiter.live(), 0);
+        let _c = limiter.try_acquire().expect("permit after drain");
+        assert!(limiter.try_acquire().is_none());
+    }
+
+    #[test]
+    fn zero_limit_means_no_peers() {
+        let limiter = PeerLimiter::new(0);
+        assert_eq!(limiter.limit(), 0);
+        assert!(limiter.try_acquire().is_none());
+        limiter.set_limit(1);
+        assert!(limiter.try_acquire().is_some());
+        limiter.set_limit(0);
+        assert_eq!(limiter.limit(), 0);
+    }
+
+    #[tokio::test]
+    async fn async_acquire_waits_for_release() {
+        let limiter = PeerLimiter::new(1);
+        let held = limiter.acquire().await.expect("first permit");
+        let waiting = {
+            let limiter = limiter.clone();
+            tokio::spawn(async move { limiter.acquire().await.is_some() })
+        };
+        tokio::task::yield_now().await;
+        drop(held);
+        assert!(waiting.await.expect("join"));
+    }
 }
