@@ -649,6 +649,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         listen,
         connect: Some(ConnectionOptions {
             proxy_url: opts.socks_url.take(),
+            http_proxy_url: None,
             enable_tcp: !opts.disable_tcp_connect,
             peer_opts: Some(PeerConnectionOptions {
                 connect_timeout: Some(opts.peer_connect_timeout),
@@ -673,6 +674,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
             wrap(FilesystemStorageFactory::default()).boxed()
         }),
         concurrent_init_limit: Some(opts.concurrent_init_limit),
+        bitv_factory: None,
         root_span: None,
         fastresume: false,
         cancellation_token: Some(cancel.clone()),

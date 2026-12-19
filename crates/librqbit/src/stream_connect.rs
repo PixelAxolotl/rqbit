@@ -36,6 +36,10 @@ pub struct ConnectionOptions {
     // socks5://[username:password@]host:port
     // If set, all outgoing connections will go through the proxy over TCP.
     pub proxy_url: Option<String>,
+    // http(s)://[username:password@]host:port or socks5://...
+    // Proxy for the HTTP client (trackers, blocklist, ...). Falls back to
+    // `proxy_url` when unset.
+    pub http_proxy_url: Option<String>,
     // TCP outgoing connections are enabled by default
     pub enable_tcp: bool,
     pub peer_opts: Option<PeerConnectionOptions>,
@@ -46,6 +50,7 @@ impl Default for ConnectionOptions {
         Self {
             enable_tcp: true,
             proxy_url: None,
+            http_proxy_url: None,
             peer_opts: None,
         }
     }
@@ -366,6 +371,14 @@ mod tests {
         ] {
             assert!(SocksProxyConfig::parse(url).is_err(), "should reject {url}");
         }
+    }
+
+    #[test]
+    fn default_connection_options_have_no_proxies() {
+        let opts = ConnectionOptions::default();
+        assert!(opts.proxy_url.is_none());
+        assert!(opts.http_proxy_url.is_none());
+        assert!(opts.peer_opts.is_none());
     }
 
     #[test]

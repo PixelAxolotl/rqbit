@@ -709,6 +709,10 @@ impl Session {
                 .context("error initializing session persistence store")?;
 
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
+            let http_proxy_url = opts
+                .connect
+                .as_ref()
+                .and_then(|s| s.http_proxy_url.as_ref().or(s.proxy_url.as_ref()));
             let proxy_config = match proxy_url {
                 Some(pu) => Some(
                     SocksProxyConfig::parse(pu)
@@ -722,9 +726,9 @@ impl Session {
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
             let reqwest_client = {
-                let builder = if let Some(proxy_url) = proxy_url {
-                    let proxy = reqwest::Proxy::all(proxy_url)
-                        .context("error creating socks5 proxy for HTTP")?;
+                let builder = if let Some(proxy_url) = http_proxy_url {
+                    let proxy =
+                        reqwest::Proxy::all(proxy_url).context("error creating proxy for HTTP")?;
                     reqwest::Client::builder().proxy(proxy)
                 } else {
                     #[allow(unused_mut)]
@@ -1385,7 +1389,9 @@ impl Session {
                     output_folder,
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
-                    peer_limit: opts.peer_limit.or(self.peer_limit),
+                    peer_limit: std::sync::atomic::AtomicUsize::new(
+                        opts.peer_limit.or(self.peer_limit).unwrap_or(128),
+                    ),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },
