@@ -12,15 +12,23 @@ pub struct LimitsConfig {
     pub download_bps: Option<NonZeroU32>,
 }
 
+struct Bucket {
+    limiter: RateLimiter,
+    burst: NonZeroU32,
+}
+
 struct Limit {
-    limiter: ArcSwapOption<RateLimiter>,
+    limiter: ArcSwapOption<Bucket>,
     current_bps: std::sync::atomic::AtomicU32,
 }
 
 impl Limit {
-    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
+    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<Bucket>> {
         let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
+        Some(Arc::new(Bucket {
+            limiter: RateLimiter::direct(Quota::per_second(bps)),
+            burst: bps,
+        }))
     }
 
     fn new(bps: Option<NonZeroU32>) -> Self {
@@ -32,11 +40,20 @@ impl Limit {
     }
 
     async fn acquire(&self, size: NonZeroU32) -> crate::Result<()> {
-        let lim = self.limiter.load().clone();
-        if let Some(rl) = lim.as_ref() {
-            rl.until_n_ready(size).await?;
+        // Governor rejects sizes above the burst, so take them in parts, re-reading the limit each time.
+        let mut left = size;
+        loop {
+            let lim = self.limiter.load().clone();
+            let Some(bucket) = lim.as_ref() else {
+                return Ok(());
+            };
+            let part = left.min(bucket.burst);
+            bucket.limiter.until_n_ready(part).await?;
+            match NonZeroU32::new(left.get() - part.get()) {
+                Some(rest) => left = rest,
+                None => return Ok(()),
+            }
         }
-        Ok(())
     }
 
     fn set(&self, limit: Option<NonZeroU32>) {
@@ -95,5 +112,48 @@ impl Limits {
             upload_bps: self.get_upload_bps(),
             download_bps: self.get_download_bps(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn nz(v: u32) -> NonZeroU32 {
+        NonZeroU32::new(v).unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_above_limit_waits_instead_of_failing() {
+        let limit = Limit::new(Some(nz(1000)));
+        let start = Instant::now();
+        limit.acquire(nz(2500)).await.unwrap();
+        // 2500 bytes at 1000 B/s, less the first second's 1000-byte burst
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(1400), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn limit_lowered_or_removed_while_waiting_does_not_error() {
+        for new_limit in [Some(nz(500)), None] {
+            let limit = Arc::new(Limit::new(Some(nz(1000))));
+            let waiter = {
+                let limit = limit.clone();
+                tokio::spawn(async move { limit.acquire(nz(2000)).await })
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            limit.set(new_limit);
+            waiter.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn no_limit_returns_at_once() {
+        let limit = Limit::new(None);
+        let start = Instant::now();
+        limit.acquire(nz(1 << 20)).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(50));
     }
 }
