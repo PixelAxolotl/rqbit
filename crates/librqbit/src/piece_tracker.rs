@@ -276,7 +276,22 @@ impl PieceTracker {
         count
     }
 
+    /// Release one piece back to QUEUED if the peer still owns it. Returns whether it did.
+    pub fn release_piece_owned_by(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> bool {
+        if !self.is_inflight_by(piece, peer) {
+            return false;
+        }
+        self.inflight.remove(&piece);
+        self.chunks.mark_piece_broken_if_not_have(piece);
+        true
+    }
+
     // === QUERIES ===
+
+    /// Whether the piece is in-flight and reserved by this peer.
+    pub fn is_inflight_by(&self, piece: ValidPieceIndex, peer: PeerHandle) -> bool {
+        self.get_inflight(piece).is_some_and(|i| i.peer == peer)
+    }
 
     /// Get the inflight info for a piece, if it's currently being downloaded.
     pub fn get_inflight(&self, piece: ValidPieceIndex) -> Option<&InflightPiece> {
@@ -636,6 +651,36 @@ mod tests {
         // Verify peer A's pieces are no longer in-flight
         assert!(!tracker.is_inflight(piece_a1));
         assert!(!tracker.is_inflight(piece_a2));
+    }
+
+    #[test]
+    fn test_release_one_piece_only_by_its_owner() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(5));
+        let file_infos = make_test_file_infos(5);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let acquire = |tracker: &mut PieceTracker| match tracker.acquire_piece(AcquireRequest {
+            peer: peer(1),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        }) {
+            AcquireResult::Reserved(p) => p,
+            _ => panic!("Expected Reserved"),
+        };
+        let a = acquire(&mut tracker);
+        let b = acquire(&mut tracker);
+
+        assert!(!tracker.release_piece_owned_by(a, peer(2)));
+        assert!(tracker.is_inflight_by(a, peer(1)));
+        assert!(tracker.release_piece_owned_by(a, peer(1)));
+        assert!(!tracker.is_inflight(a));
+        assert!(tracker.is_inflight_by(b, peer(1)));
+        assert!(!tracker.release_piece_owned_by(a, peer(1)));
+        // Four pieces are left to hand out: the released one is among them.
+        assert!((0..4).any(|_| acquire(&mut tracker) == a));
     }
 
     #[test]

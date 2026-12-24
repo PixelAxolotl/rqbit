@@ -65,6 +65,8 @@ pub(super) enum Wire {
         data: Vec<u8>,
     },
     Cancel(u32, u32, u32),
+    // BEP 6 "reject request".
+    Reject(u32, u32, u32),
     Extended,
     Other(u8),
     // BitTorrent v2 (BEP 52), the payloads as sent.
@@ -223,6 +225,7 @@ impl FakePeer {
                 data: p[8..].to_vec(),
             },
             (8, 12) => Wire::Cancel(be32(p), be32(&p[4..]), be32(&p[8..])),
+            (16, 12) => Wire::Reject(be32(p), be32(&p[4..]), be32(&p[8..])),
             (20, _) => Wire::Extended,
             (21, 48) => Wire::HashRequest(p.to_vec()),
             (22, n) if n >= 48 => Wire::Hashes(p.to_vec()),

@@ -160,6 +160,8 @@ struct ManagePeerArgs {
     handshake_supports_extended: bool,
     // A BitTorrent v2 connection (BEP 52): the hash messages may be used.
     v2: bool,
+    // BEP 6: both sides announced the Fast extension (we always do).
+    fast: bool,
     read_buf: ReadBuf,
     write_buf: Box<[u8; MAX_MSG_LEN]>,
     read: BoxAsyncReadVectored,
@@ -286,6 +288,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         // What the peer supports is in the peer's handshake, not in ours.
         let handshake_supports_extended = incoming.handshake.supports_extended();
         let v2 = self.is_v2_connection(info_hash);
+        let fast = incoming.handshake.supports_fast();
 
         self.handler
             .on_handshake(incoming.handshake, incoming.kind, v2)
@@ -294,6 +297,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         self.manage_peer(ManagePeerArgs {
             handshake_supports_extended,
             v2,
+            fast,
             read_buf: incoming.read_buf,
             write_buf,
             read: incoming.reader,
@@ -337,6 +341,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         async move {
             let handshake_supports_extended = handshake.supports_extended();
+            let fast = handshake.supports_fast();
             let v2 = self.is_v2_connection(handshake.info_hash);
             self.handler
                 .on_handshake(handshake, ckind, v2)
@@ -345,6 +350,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             self.manage_peer(ManagePeerArgs {
                 handshake_supports_extended,
                 v2,
+                fast,
                 read_buf,
                 write_buf,
                 read,
@@ -470,6 +476,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         let ManagePeerArgs {
             handshake_supports_extended,
             v2,
+            fast,
             mut read_buf,
             mut write_buf,
             mut read,
@@ -525,6 +532,16 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 )
                 .await?;
                 trace!("sent bitfield");
+            } else if fast {
+                // BEP 6: a peer without a bitfield to show must say so.
+                let len = Message::HaveNone.serialize(&mut *write_buf, &Default::default)?;
+                with_timeout(
+                    "writing have_none",
+                    rwtimeout,
+                    write.write_all(&write_buf[..len]).map_err(Error::Write),
+                )
+                .await?;
+                trace!("sent have_none");
             }
 
             let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
@@ -673,6 +690,11 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 if !v2 && message.is_v2() {
                     return Err(Error::DisconnectWithSource(anyhow::anyhow!(
                         "peer sent {message:?}, but BitTorrent v2 was not negotiated"
+                    )));
+                }
+                if !fast && message.is_fast_extension() {
+                    return Err(Error::DisconnectWithSource(anyhow::anyhow!(
+                        "peer sent {message:?}, but the fast extension was not negotiated"
                     )));
                 }
 

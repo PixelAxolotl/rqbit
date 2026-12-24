@@ -949,6 +949,7 @@ impl TorrentStateLive {
             p.connecting_to_live(h.peer_id, &self.peers, connection_kind);
             if let Some(live) = p.get_live_mut() {
                 live.v2 = v2;
+                live.fast.enabled = h.supports_fast();
             }
         });
         if v2 {
@@ -1274,6 +1275,8 @@ const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 struct PeerFlowControl {
     i_am_choked: bool,
     request_window: usize,
+    // Notified when the peer lets us request more: it unchoked us, or allowed a piece (BEP 6).
+    may_request_more: Arc<Notify>,
 }
 
 impl PeerFlowControl {
@@ -1281,6 +1284,7 @@ impl PeerFlowControl {
         Self {
             i_am_choked: true,
             request_window: max_request_window,
+            may_request_more: Default::default(),
         }
     }
 }
@@ -1350,6 +1354,16 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 .on_received_piece(piece)
                 .await
                 .context("on_received_piece")?,
+            Message::HaveAll => self.on_have_all().context("on_have_all")?,
+            // The same as a peer that sends no bitfield: wait for its first "have".
+            Message::HaveNone => trace!("peer has no pieces"),
+            Message::RejectRequest(request) => self
+                .on_reject_request(request)
+                .context("on_reject_request")?,
+            Message::AllowedFast(piece) => self.on_allowed_fast(piece),
+            Message::SuggestPiece(_) => {
+                trace!("received \"suggest piece\", it is only a hint and we don't use it")
+            }
             Message::KeepAlive => {
                 trace!("keepalive received");
             }
@@ -1407,8 +1421,14 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize> {
+        let fast = self.peer_supports_fast();
         let g = self.state.lock_read("serialize_bitfield_message_to_buf");
-        let msg = Message::Bitfield(ByteBuf(g.get_chunks()?.get_have_pieces().as_bytes()));
+        let chunks = g.get_chunks()?;
+        let msg = if fast && chunks.get_hns().have_bytes == self.state.lengths.total_length() {
+            Message::HaveAll
+        } else {
+            Message::Bitfield(ByteBuf(chunks.get_have_pieces().as_bytes()))
+        };
         let len = msg.serialize(buf, &Default::default)?;
         trace!("sending: {:?}, length={}", &msg, len);
         Ok(len)
@@ -1707,10 +1727,12 @@ impl PeerHandler {
     ///
     /// Returns the piece index to download, or None if no pieces are available.
     fn acquire_next_piece(&self) -> crate::Result<Option<ValidPieceIndex>> {
-        if self.is_choked() {
+        let choked = self.is_choked();
+        if choked && !self.may_request_while_choked(None) {
             debug!("we are choked, can't acquire piece");
             return Ok(None);
         }
+        let now = Instant::now();
 
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
@@ -1722,6 +1744,7 @@ impl PeerHandler {
                 let mut g = self.state.lock_write("acquire_next_piece");
 
                 let bf = &live.bitfield;
+                let fast = &live.fast;
                 // Extract references to disjoint fields
                 let TorrentStateLocked {
                     pieces,
@@ -1742,6 +1765,7 @@ impl PeerHandler {
                     // layer is still being fetched) could not be checked, so it is not requested.
                     peer_has_piece: |p| {
                         bf.get(p.get() as usize).map(|v| *v) == Some(true)
+                            && fast.may_request(p, choked, now)
                             && self.state.metadata.info.can_verify_piece(p)
                     },
                     can_steal: |p| {
@@ -1778,6 +1802,9 @@ impl PeerHandler {
 
     fn on_download_request(&self, request: Request) -> anyhow::Result<()> {
         if self.state.torrent().options.disable_upload() {
+            if self.reject_request(request) {
+                return Ok(());
+            }
             anyhow::bail!("upload disabled, but peer requested a piece")
         }
 
@@ -1811,6 +1838,9 @@ impl PeerHandler {
             .get_chunks()?
             .is_chunk_ready_to_upload(&chunk_info)
         {
+            if self.reject_request(request) {
+                return Ok(());
+            }
             anyhow::bail!(
                 "got request for a chunk that is not ready to upload. chunk {:?}",
                 chunk_info
@@ -1821,6 +1851,99 @@ impl PeerHandler {
             .ratelimit_upload_tx
             .send((self.tx.clone(), chunk_info))?;
         Ok(())
+    }
+
+    fn peer_supports_fast(&self) -> bool {
+        self.state
+            .peers
+            .with_live(self.addr, |live| live.fast.enabled)
+            .unwrap_or_default()
+    }
+
+    /// BEP 6: tell the peer that we won't answer its request. Returns false if the peer doesn't
+    /// support that.
+    fn reject_request(&self, request: Request) -> bool {
+        if !self.peer_supports_fast() {
+            return false;
+        }
+        debug!(?request, "rejecting request");
+        let _ = self
+            .tx
+            .send(WriterRequest::Message(Message::RejectRequest(request)));
+        true
+    }
+
+    /// BEP 6: the peer won't answer one of our requests. Give the piece back, so that another
+    /// peer (or this one, later) can be asked for it.
+    fn on_reject_request(&self, request: Request) -> anyhow::Result<()> {
+        let Some(chunk) = self
+            .state
+            .lengths
+            .validate_piece_index(request.index)
+            .and_then(|piece| {
+                self.state.lengths.chunk_info_from_received_data(
+                    piece,
+                    request.begin,
+                    request.length,
+                )
+            })
+        else {
+            debug!(?request, "peer rejected an invalid request, ignoring");
+            return Ok(());
+        };
+        let piece = chunk.piece_index;
+
+        let was_inflight = self
+            .state
+            .peers
+            .with_live_mut(self.addr, "on_reject_request", |live| {
+                // This also settles the reject that answers a "cancel" of ours.
+                if !matches!(
+                    live.remove_inflight_request(&chunk),
+                    RemoveInflightRequestResult::Expected
+                ) {
+                    return false;
+                }
+                live.fast.on_rejected(piece, Instant::now());
+                live.cancel_inflight_requests_for_piece(piece);
+                true
+            })
+            .unwrap_or_default();
+        if !was_inflight {
+            trace!(?request, "peer rejected a request that is not in flight");
+            return Ok(());
+        }
+
+        debug!(?request, "peer rejected our request");
+        if self
+            .state
+            .lock_write("on_reject_request")
+            .get_pieces_mut()?
+            .release_piece_owned_by(piece, self.addr)
+        {
+            self.state.new_pieces_notify.notify_waiters();
+        }
+        self.notify_request_slots_changed();
+        Ok(())
+    }
+
+    fn on_allowed_fast(&self, piece: u32) {
+        let Some(piece) = self.state.lengths.validate_piece_index(piece) else {
+            debug!(piece, "peer allowed an invalid piece, ignoring");
+            return;
+        };
+        self.state
+            .peers
+            .with_live_mut(self.addr, "on_allowed_fast", |live| {
+                live.fast.on_allowed_fast(piece)
+            });
+        self.notify_may_request_more();
+    }
+
+    fn on_have_all(&self) -> anyhow::Result<()> {
+        let mut bf = make_piece_bitfield(&self.state.lengths);
+        bf[..self.state.lengths.total_pieces() as usize].fill(true);
+        self.on_bitfield(ByteBufOwned(bf.into_boxed_slice().into()))
     }
 
     fn on_have(&self, have: u32) {
@@ -1908,13 +2031,15 @@ impl PeerHandler {
         .await;
     }
 
-    async fn wait_for_request_slot(&self) {
+    /// Wait until we may send a request: for `piece`, or before one is chosen, for any piece.
+    /// Also returns if `piece` is no longer ours to request.
+    async fn wait_for_request_slot(&self, piece: Option<ValidPieceIndex>) {
         loop {
             let Some(notify) = self.request_slots_changed() else {
                 return;
             };
             let notified = notify.notified();
-            if self.can_send_request() {
+            if self.can_send_request(piece) || piece.is_some_and(|p| !self.owns_piece(p)) {
                 return;
             }
             notified.await;
@@ -1974,10 +2099,15 @@ impl PeerHandler {
             }
 
             update_interest(self, true)?;
-            aframe!(self.wait_for_request_slot()).await;
+            aframe!(self.wait_for_request_slot(None)).await;
 
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
+            let may_request_more = self
+                .lock_flow_control("may_request_more")
+                .may_request_more
+                .clone();
+            let may_request_more = may_request_more.notified();
             let next = match self.acquire_next_piece()? {
                 Some(next) => next,
                 None => {
@@ -1985,7 +2115,12 @@ impl PeerHandler {
                     match aframe!(tokio::time::timeout(
                         // Half of default rw timeout not to race with it.
                         Duration::from_secs(5),
-                        new_piece_notify
+                        async {
+                            tokio::select! {
+                                _ = new_piece_notify => {}
+                                _ = may_request_more => {}
+                            }
+                        }
                     ))
                     .await
                     {
@@ -2003,7 +2138,7 @@ impl PeerHandler {
                     length: chunk.size,
                 };
 
-                aframe!(self.wait_for_request_slot()).await;
+                aframe!(self.wait_for_request_slot(Some(next))).await;
 
                 self.state
                     .ratelimits
@@ -2017,7 +2152,13 @@ impl PeerHandler {
                         .await?;
                 }
 
-                aframe!(self.wait_for_request_slot()).await;
+                aframe!(self.wait_for_request_slot(Some(next))).await;
+
+                // The peer rejected a request for this piece (BEP 6), or another peer stole it.
+                if !self.owns_piece(next) {
+                    debug!(piece = %next, "piece is not ours anymore, not requesting the rest");
+                    break;
+                }
 
                 match self
                     .state
@@ -2070,7 +2211,12 @@ impl PeerHandler {
     fn on_i_am_unchoked(&self) {
         trace!("we are unchoked");
         self.lock_flow_control("i_am_choked = false").i_am_choked = false;
-        self.notify_request_slots_changed();
+        self.state
+            .peers
+            .with_live_mut(self.addr, "on_i_am_unchoked", |live| {
+                live.fast.on_unchoked()
+            });
+        self.notify_may_request_more();
     }
 
     async fn on_received_piece(&self, piece: Piece<ByteBuf<'_>>) -> anyhow::Result<()> {
@@ -2227,13 +2373,31 @@ impl PeerHandler {
             .with_live(self.addr, |live| live.requested_inflight_count())
     }
 
-    fn can_send_request(&self) -> bool {
+    /// BEP 6: whether the peer lets us request this piece, or any if None, while it chokes us.
+    fn may_request_while_choked(&self, piece: Option<ValidPieceIndex>) -> bool {
+        self.state
+            .peers
+            .with_live(self.addr, |live| match piece {
+                Some(piece) => live.fast.may_request_while_choked(piece),
+                None => live.fast.has_allowed(),
+            })
+            .unwrap_or_default()
+    }
+
+    fn owns_piece(&self, piece: ValidPieceIndex) -> bool {
+        self.state
+            .lock_read("owns_piece")
+            .get_pieces()
+            .is_ok_and(|p| p.is_inflight_by(piece, self.addr))
+    }
+
+    fn can_send_request(&self, piece: Option<ValidPieceIndex>) -> bool {
         let (i_am_choked, request_window) = {
             let flow = self.lock_flow_control("can_send_request");
             (flow.i_am_choked, flow.request_window)
         };
 
-        if i_am_choked {
+        if i_am_choked && !self.may_request_while_choked(piece) {
             return false;
         }
 
@@ -2252,6 +2416,13 @@ impl PeerHandler {
         self.state
             .peers
             .with_live(self.addr, |live| live.request_slots_changed())
+    }
+
+    fn notify_may_request_more(&self) {
+        self.lock_flow_control("notify_may_request_more")
+            .may_request_more
+            .notify_waiters();
+        self.notify_request_slots_changed();
     }
 
     fn notify_request_slots_changed(&self) {

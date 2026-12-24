@@ -1,8 +1,9 @@
 pub mod stats;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
+use std::time::{Duration, Instant};
 
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
@@ -248,6 +249,54 @@ impl Peer {
     }
 }
 
+/// BEP 6: how long not to ask a peer again for a piece it rejected a request for.
+const REJECTED_PIECE_RETRY: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+/// Fast extension (BEP 6) state of a live peer.
+#[derive(Debug, Default)]
+pub(crate) struct FastState {
+    /// Both sides announced the extension.
+    pub enabled: bool,
+    /// Pieces the peer lets us request while it chokes us.
+    allowed: HashSet<ValidPieceIndex>,
+    /// Pieces the peer rejected a request for, and when.
+    rejected: HashMap<ValidPieceIndex, Instant>,
+}
+
+impl FastState {
+    pub fn on_allowed_fast(&mut self, piece: ValidPieceIndex) {
+        self.allowed.insert(piece);
+    }
+
+    pub fn on_rejected(&mut self, piece: ValidPieceIndex, now: Instant) {
+        self.rejected.insert(piece, now);
+        // The peer took back its permission, if it gave one.
+        self.allowed.remove(&piece);
+    }
+
+    /// Requests rejected because of a choke may be repeated now.
+    pub fn on_unchoked(&mut self) {
+        self.rejected.clear();
+    }
+
+    /// Whether anything at all can be requested while choked.
+    pub fn has_allowed(&self) -> bool {
+        !self.allowed.is_empty()
+    }
+
+    pub fn may_request_while_choked(&self, piece: ValidPieceIndex) -> bool {
+        self.allowed.contains(&piece)
+    }
+
+    pub fn may_request(&self, piece: ValidPieceIndex, choked: bool, now: Instant) -> bool {
+        (!choked || self.may_request_while_choked(piece))
+            && self
+                .rejected
+                .get(&piece)
+                .is_none_or(|at| now.duration_since(*at) >= REJECTED_PIECE_RETRY)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
     #[allow(dead_code)]
@@ -283,6 +332,7 @@ pub(crate) struct LivePeerState {
 
     // A BitTorrent v2 connection (BEP 52): hashes may be asked of it.
     pub v2: bool,
+    pub fast: FastState,
 }
 
 impl LivePeerState {
@@ -304,6 +354,7 @@ impl LivePeerState {
             tx,
             connection_kind,
             v2: false,
+            fast: Default::default(),
         }
     }
 
@@ -375,4 +426,47 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod fast_tests {
+    use librqbit_core::lengths::Lengths;
+
+    use super::*;
+
+    fn piece(index: u32) -> ValidPieceIndex {
+        Lengths::new(4 * 16384, 16384)
+            .unwrap()
+            .validate_piece_index(index)
+            .unwrap()
+    }
+
+    #[test]
+    fn only_allowed_pieces_may_be_requested_while_choked() {
+        let mut f = FastState::default();
+        let now = Instant::now();
+        assert!(!f.has_allowed());
+        assert!(f.may_request(piece(1), false, now));
+        assert!(!f.may_request(piece(1), true, now));
+
+        f.on_allowed_fast(piece(1));
+        assert!(f.has_allowed());
+        assert!(f.may_request(piece(1), true, now));
+        assert!(!f.may_request(piece(2), true, now));
+    }
+
+    #[test]
+    fn a_rejected_piece_is_retried_later_or_after_an_unchoke() {
+        let mut f = FastState::default();
+        let now = Instant::now();
+        f.on_allowed_fast(piece(1));
+        f.on_rejected(piece(1), now);
+        assert!(!f.has_allowed(), "a reject takes the permission back");
+        assert!(!f.may_request(piece(1), false, now));
+        assert!(f.may_request(piece(2), false, now));
+        assert!(f.may_request(piece(1), false, now + REJECTED_PIECE_RETRY));
+
+        f.on_unchoked();
+        assert!(f.may_request(piece(1), false, now));
+    }
 }

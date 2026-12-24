@@ -17,6 +17,7 @@ use librqbit_core::{
     torrent_metainfo::torrent_from_bytes,
 };
 use tempfile::TempDir;
+use tokio::{io::AsyncReadExt, time::timeout};
 
 use crate::{
     Session,
@@ -25,7 +26,7 @@ use crate::{
         e2e_v2::{
             PIECE_LEN, SessionSetup, add, completed, connect_with_hash, new_session, sample_files,
         },
-        fake_peer::{FakePeer, Recv, Wire, run},
+        fake_peer::{FakePeer, Recv, Wire, handshake_bytes_with_reserved, peer_id, run},
         v2_torrent::V2Files,
     },
     torrent_state::{
@@ -34,6 +35,7 @@ use crate::{
     },
 };
 
+const MSGID_HAVE_ALL: u8 = 14;
 const MSGID_HASH_REQUEST: u8 = 21;
 const MSGID_HASHES: u8 = 22;
 
@@ -271,6 +273,58 @@ async fn test_v2_seeder_answers_hash_requests() -> anyhow::Result<()> {
             )
             .await?;
         v1_peer.expect_closed(Duration::from_secs(10)).await?;
+        seeder.stop().await;
+        Ok(())
+    })
+    .await
+}
+
+/// Hash messages (BEP 52) and the Fast extension (BEP 6) work on the same connection: a peer
+/// that announces both gets "have all", hashes, a hash reject and the block it asks for.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_v2_hash_messages_on_a_fast_connection() -> anyhow::Result<()> {
+    run(async {
+        let files = sample_files(33);
+        let torrent = Bytes::from(files.torrent("v2", PIECE_LEN, false).to_bytes());
+        let info_hash: Id20 = torrent_from_bytes(&torrent)?.info_hash;
+        let (_dir, seeder, _handle) = start_seeder(&files, torrent).await?;
+        let addr = seeder.listen_addr().context("listen addr")?;
+
+        let mut reserved = [0u8; 8];
+        reserved[7] = 0x14;
+        let mut peer = FakePeer::connect_without_handshake(addr).await?;
+        peer.send_raw(&handshake_bytes_with_reserved(
+            info_hash,
+            &peer_id(b"-FK0052-"),
+            reserved,
+        ))
+        .await?;
+        let mut reply = [0u8; 68];
+        timeout(Duration::from_secs(5), peer.stream.read_exact(&mut reply)).await??;
+        assert_eq!(reply[27], 0x14, "v2 and fast bits");
+
+        let (msgs, closed) = peer.collect(Duration::from_millis(700)).await;
+        assert!(!closed);
+        assert!(msgs.contains(&Wire::Other(MSGID_HAVE_ALL)), "{msgs:?}");
+
+        let (root, _) = files.piece_layers(PIECE_LEN)[0].clone();
+        peer.send(MSGID_HASH_REQUEST, &hash_request(&root, 1, 0, 2, 0))
+            .await?;
+        let hashes = next_hash_message(&mut peer, Duration::from_secs(10)).await?;
+        assert!(matches!(hashes, Wire::Hashes(_)), "{hashes:?}");
+
+        let unknown = hash_request(&Id32::new([7; 32]), 1, 0, 2, 0);
+        peer.send(MSGID_HASH_REQUEST, &unknown).await?;
+        let reject = next_hash_message(&mut peer, Duration::from_secs(10)).await?;
+        assert_eq!(reject, Wire::HashReject(unknown));
+
+        peer.request(0, 0, 16384).await?;
+        let (msgs, closed) = peer.collect(Duration::from_millis(700)).await;
+        assert!(!closed);
+        assert!(
+            msgs.iter().any(|m| matches!(m, Wire::Piece { .. })),
+            "the block was not sent"
+        );
         seeder.stop().await;
         Ok(())
     })
