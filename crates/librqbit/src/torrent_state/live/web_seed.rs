@@ -222,6 +222,15 @@ pub(super) enum Segment {
     Zeros(u64),
 }
 
+/// Whether a web seed URL is that of a directory holding `name/…`. A v2-only
+/// torrent (BEP 52) has no `length`: one with a single file is told by a `file
+/// tree` that holds nothing but a file called like the torrent.
+fn is_multi_file(has_length: bool, name: &str, files: &[crate::file_info::FileInfo]) -> bool {
+    let single_v2 =
+        matches!(files, [f] if f.relative_filename.as_path() == std::path::Path::new(name));
+    !has_length && !single_v2
+}
+
 /// Work out which HTTP requests make up bytes `[offset, offset + len)` of the
 /// torrent. A single-file torrent's base URL is the file itself unless it ends
 /// in `/`; a multi-file torrent's is the directory holding `name/…`.
@@ -366,7 +375,11 @@ async fn one_piece(
         let offset = state.lengths.piece_offset(piece);
         let info = state.info();
         let name = info.name().map(|n| n.into_owned()).unwrap_or_default();
-        let multi = info.info().length.is_none();
+        let multi = is_multi_file(
+            info.info().length.is_some(),
+            &name,
+            &state.metadata.file_infos,
+        );
         let segments = plan(base, &name, multi, &state.metadata.file_infos, offset, len)?;
         let mut buf: Vec<u8> = Vec::with_capacity(len as usize);
         for seg in segments {
@@ -567,6 +580,16 @@ mod tests {
                 end: 29
             }]
         );
+    }
+
+    #[test]
+    fn a_v2_single_file_torrent_is_told_by_its_file_tree() {
+        let one = [file("a.iso", 0, 100, false)];
+        assert!(!is_multi_file(true, "whatever", &one));
+        assert!(!is_multi_file(false, "a.iso", &one));
+        assert!(is_multi_file(false, "dir", &one));
+        let two = [file("a.iso", 0, 100, false), file("b", 128, 5, false)];
+        assert!(is_multi_file(false, "a.iso", &two));
     }
 
     #[test]
