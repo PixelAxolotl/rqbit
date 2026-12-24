@@ -3074,6 +3074,7 @@ dependencies = [
  "memmap2",
  "metrics-exporter-prometheus",
  "mime_guess",
+ "network-interface",
  "nix",
  "notify",
  "parking_lot",

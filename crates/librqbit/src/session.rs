@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -118,6 +118,8 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
+    /// Same binding and proxy as `reqwest_client`, with web seed timeouts.
+    pub(crate) web_seed_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -671,7 +673,26 @@ impl Session {
                 None => None,
             };
 
-            let listen_result = if let Some(listen_opts) = opts.listen.take() {
+            // Windows only steers outgoing traffic to an adapter, so sockets that
+            // receive must be bound to the adapter's own address, never to a
+            // wildcard one. IPv4 only: there is nothing to bind to without it.
+            #[cfg(windows)]
+            let adapter_ip: Option<IpAddr> = match opts.bind_device_name.as_ref() {
+                Some(name) => {
+                    Some(IpAddr::V4(device_ipv4(name).with_context(|| {
+                        format!("no IPv4 address on adapter {name}")
+                    })?))
+                }
+                None => None,
+            };
+            #[cfg(not(windows))]
+            let adapter_ip: Option<IpAddr> = None;
+
+            let listen_result = if let Some(mut listen_opts) = opts.listen.take() {
+                if let Some(ip) = adapter_ip {
+                    listen_opts.listen_addr.set_ip(ip);
+                    listen_opts.ipv4_only = true;
+                }
                 Some(
                     listen_opts
                         .start(
@@ -695,11 +716,15 @@ impl Session {
                         dht_config.bootstrap_addrs,
                         Some(token.clone()),
                         bind_device.as_ref(),
+                        adapter_ip,
                     )
                     .await
                     .context("error initializing persistent DHT")?
                 } else {
-                    let listen_addr = dht_listen_addr(dht_config.port, None, opts.ipv4_only);
+                    let mut listen_addr = dht_listen_addr(dht_config.port, None, opts.ipv4_only);
+                    if let Some(ip) = adapter_ip {
+                        listen_addr.set_ip(ip);
+                    }
                     DhtBuilder::with_config(DhtConfig {
                         bootstrap_addrs: dht_config.bootstrap_addrs,
                         cancellation_token: Some(token.child_token()),
@@ -793,36 +818,21 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
-            let reqwest_client = {
-                let builder = if let Some(proxy_url) = http_proxy_url {
-                    let proxy =
-                        reqwest::Proxy::all(proxy_url).context("error creating proxy for HTTP")?;
-                    reqwest::Client::builder().proxy(proxy)
-                } else {
-                    #[allow(unused_mut)]
-                    let mut b = reqwest::Client::builder();
-                    #[cfg(not(windows))]
-                    if let Some(bd) = opts.bind_device_name.as_ref() {
-                        b = b.interface(bd);
-                    }
-                    // reqwest cannot bind to an interface on Windows, so bind
-                    // the source address. It fails closed once the adapter
-                    // loses that address.
-                    #[cfg(windows)]
-                    if let Some(bd) = opts.bind_device_name.as_ref() {
-                        b = b.local_address(
-                            device_addr(bd)
-                                .with_context(|| format!("no usable address on adapter {bd}"))?,
-                        );
-                    }
-                    b
-                };
-
-                builder
-                    .user_agent(&client_name_and_version)
-                    .build()
-                    .context("error building HTTP(S) client")?
+            let http_client_builder = || -> anyhow::Result<reqwest::ClientBuilder> {
+                Ok(http_client_builder(
+                    http_proxy_url.map(String::as_str),
+                    opts.bind_device_name.as_deref(),
+                )?
+                .user_agent(&client_name_and_version))
             };
+            let reqwest_client = http_client_builder()?
+                .build()
+                .context("error building HTTP(S) client")?;
+            let web_seed_client = http_client_builder()?
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .context("error building web seed HTTP(S) client")?;
 
             let stream_connector = Arc::new(
                 StreamConnector::new(StreamConnectorArgs {
@@ -858,12 +868,20 @@ impl Session {
                 None
             };
 
-            let udp_tracker_client = UdpTrackerClient::new(token.clone(), bind_device.as_ref())
-                .await
-                .context("error creating UDP tracker client")?;
+            let udp_tracker_ip = adapter_ip.unwrap_or(if opts.ipv4_only {
+                Ipv4Addr::UNSPECIFIED.into()
+            } else {
+                Ipv6Addr::UNSPECIFIED.into()
+            });
+            let udp_tracker_client =
+                UdpTrackerClient::new(token.clone(), bind_device.as_ref(), udp_tracker_ip)
+                    .await
+                    .context("error creating UDP tracker client")?;
 
             let lsd = {
-                if opts.disable_local_service_discovery {
+                // LSD listens on a wildcard address, which would take packets
+                // from any adapter on Windows.
+                if opts.disable_local_service_discovery || adapter_ip.is_some() {
                     None
                 } else {
                     LocalServiceDiscovery::new(LocalServiceDiscoveryOptions {
@@ -893,6 +911,7 @@ impl Session {
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
+                web_seed_client,
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -949,7 +968,10 @@ impl Session {
                         },
                     );
                 }
+                // Pointless when listening only on the adapter's address, and
+                // UPnP's own requests are not bound.
                 if listen.enable_upnp_port_forwarding
+                    && adapter_ip.is_none()
                     && let Some(announce_port) = listen.announce_port
                 {
                     info!(port = announce_port, "starting UPnP port forwarder");
@@ -2031,6 +2053,58 @@ mod tests {
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+    }
+}
+
+/// The builder for every HTTP client of a session: through the proxy if one is
+/// set, and out of the bound adapter unless the proxy is on this machine (a
+/// loopback address can't be reached from another adapter).
+fn http_client_builder(
+    proxy_url: Option<&str>,
+    bind_device_name: Option<&str>,
+) -> anyhow::Result<reqwest::ClientBuilder> {
+    #[allow(unused_mut)]
+    let mut b = reqwest::Client::builder();
+    let mut bind_device_name = bind_device_name;
+    if let Some(proxy_url) = proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_url).context("error creating proxy for HTTP")?;
+        b = b.proxy(proxy);
+        if url::Url::parse(proxy_url)
+            .ok()
+            .and_then(|u| u.host_str().map(crate::stream_connect::is_loopback_host))
+            == Some(true)
+        {
+            bind_device_name = None;
+        }
+    }
+    if let Some(bd) = bind_device_name {
+        if proxy_url.is_none() {
+            // A proxy taken from the environment or the OS settings could take
+            // the traffic around the adapter.
+            b = b.no_proxy();
+        }
+        #[cfg(not(windows))]
+        {
+            b = b.interface(bd);
+        }
+        // reqwest cannot bind to an interface on Windows, so bind the source
+        // address. It fails closed once the adapter loses that address.
+        #[cfg(windows)]
+        {
+            b = b.local_address(
+                device_addr(bd).with_context(|| format!("no usable address on adapter {bd}"))?,
+            );
+        }
+    }
+    Ok(b)
+}
+
+/// The adapter's IPv4 address, if it has a usable one.
+#[cfg(windows)]
+fn device_ipv4(name: &str) -> Option<std::net::Ipv4Addr> {
+    match device_addr(name)? {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
     }
 }
 

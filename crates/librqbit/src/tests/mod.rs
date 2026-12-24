@@ -6,3 +6,4 @@ mod e2e_stream;
 mod e2e_unselected_files;
 mod fake_peer;
 pub mod test_util;
+mod vpn;

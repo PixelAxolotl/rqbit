@@ -108,6 +108,8 @@ impl PersistentDht {
         bootstrap_addrs: Option<Vec<String>>,
         cancellation_token: Option<CancellationToken>,
         bind_device: Option<&'a BindDevice>,
+        // Listen on this address instead of the wildcard one.
+        listen_ip: Option<IpAddr>,
     ) -> BoxFuture<'a, anyhow::Result<Dht>> {
         async move {
             let config_filename = match persistence_config.config_filename {
@@ -157,7 +159,10 @@ impl PersistentDht {
                 .map(|de| (Some(de.addr.port()), Some(de.table), de.peer_store))
                 .unwrap_or((None, None, None));
 
-            let listen_addr = dht_listen_addr(port, stored_port, ipv4_only);
+            let mut listen_addr = dht_listen_addr(port, stored_port, ipv4_only);
+            if let Some(ip) = listen_ip {
+                listen_addr.set_ip(ip);
+            }
             let peer_id = routing_table.as_ref().map(|r| r.id());
 
             let dht_config = DhtConfig {
