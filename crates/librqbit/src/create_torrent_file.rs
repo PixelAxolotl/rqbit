@@ -157,13 +157,14 @@ async fn create_torrent_raw<'a>(
         }
     }
 
-    if remaining_piece_length > 0 && length > 0 {
+    // A started piece is left over, whichever file its bytes came from.
+    if remaining_piece_length < piece_length {
         piece_hashes.extend_from_slice(&piece_checksum.finish());
     }
     Ok(CreateTorrentRawResult {
         info: TorrentMetaV1Info {
             name: Some(name),
-            pieces: piece_hashes.into(),
+            pieces: Some(piece_hashes.into()),
             piece_length,
             length: if single_file_mode { Some(length) } else { None },
             md5sum: None,
@@ -176,6 +177,8 @@ async fn create_torrent_raw<'a>(
             sha1: None,
             symlink_path: None,
             private: options.private,
+            meta_version: None,
+            file_tree: None,
         },
         output_folder,
     })
@@ -243,6 +246,8 @@ pub async fn create_torrent<'a>(
             publisher_url: None,
             creation_date: None,
             info_hash,
+            info_hash_v2: None,
+            piece_layers: None,
         },
         output_folder: res.output_folder,
     })
@@ -282,5 +287,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(torrent.meta.announce_list.len(), 1);
+    }
+
+    async fn piece_count(files: &[(&str, usize)], piece_length: u32) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, len) in files {
+            std::fs::write(dir.path().join(name), vec![7u8; *len]).unwrap();
+        }
+        let torrent = create_torrent(
+            dir.path(),
+            CreateTorrentOptions {
+                piece_length: Some(piece_length),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        torrent
+            .meta
+            .info
+            .data
+            .pieces
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .len()
+            / 20
+    }
+
+    // libtorrent rejects a torrent that has more piece hashes than pieces.
+    #[tokio::test]
+    async fn test_content_ending_on_a_piece_boundary_has_no_extra_piece() {
+        assert_eq!(piece_count(&[("a", 4 * 1024)], 1024).await, 4);
+        assert_eq!(piece_count(&[("a", 4 * 1024 + 1)], 1024).await, 5);
+        assert_eq!(piece_count(&[("a", 1)], 1024).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_empty_file_does_not_drop_the_last_piece() {
+        // Whatever order the two files are read in, there are 1500 bytes: two pieces.
+        assert_eq!(piece_count(&[("a", 1500), ("b", 0)], 1024).await, 2);
     }
 }

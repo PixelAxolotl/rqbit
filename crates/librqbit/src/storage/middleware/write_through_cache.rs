@@ -50,7 +50,7 @@ impl<U: StorageFactory + Clone> StorageFactory for WriteThroughCacheStorageFacto
         Ok(WriteThroughCacheStorage {
             lru,
             underlying: self.underlying.create(shared, metadata)?,
-            lengths: *metadata.info.lengths(),
+            lengths: metadata.info.lengths().clone(),
             file_infos: metadata.file_infos.clone(),
         })
     }
@@ -121,7 +121,7 @@ impl<U: TorrentStorage> TorrentStorage for WriteThroughCacheStorage<U> {
         Ok(Box::new(WriteThroughCacheStorage {
             lru: RwLock::new(lru),
             underlying: self.underlying.take()?,
-            lengths: self.lengths,
+            lengths: self.lengths.clone(),
             file_infos: self.file_infos.clone(),
         }))
     }

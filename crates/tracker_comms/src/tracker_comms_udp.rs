@@ -269,15 +269,25 @@ impl UdpTrackerClient {
         cancel_token: CancellationToken,
         bind_device: Option<&BindDevice>,
     ) -> anyhow::Result<Self> {
-        let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
-        let sock = UdpSocket::bind_udp(
-            addr,
-            librqbit_dualstack_sockets::BindOpts {
-                device: bind_device,
-                ..Default::default()
-            },
-        )
-        .with_context(|| format!("error creating UDP socket at {addr}"))?;
+        let bind = |ip: IpAddr| {
+            let addr = SocketAddr::new(ip, 0);
+            UdpSocket::bind_udp(
+                addr,
+                librqbit_dualstack_sockets::BindOpts {
+                    device: bind_device,
+                    ..Default::default()
+                },
+            )
+            .with_context(|| format!("error creating UDP socket at {addr}"))
+        };
+        // Systems with IPv6 turned off can't create the dual-stack socket.
+        let sock = match bind(Ipv6Addr::UNSPECIFIED.into()) {
+            Ok(sock) => sock,
+            Err(e) => {
+                debug!("no dual-stack UDP socket, falling back to IPv4: {e:#}");
+                bind(Ipv4Addr::UNSPECIFIED.into())?
+            }
+        };
 
         let client = Self {
             state: Arc::new(ClientShared {

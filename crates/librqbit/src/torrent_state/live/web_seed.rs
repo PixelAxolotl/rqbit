@@ -125,17 +125,36 @@ pub(super) fn write_to_disk(
         None => return Ok(()),
     };
 
+    // Pieces whose expected hash is unknown (BEP 52: the piece layer of their file was
+    // not fetched yet) are never reserved. Should one complete all the same, it cannot be
+    // trusted: it fails like a piece whose hash did not match, and is downloaded again.
+    if !state.metadata.info.can_verify_piece(chunk_info.piece_index) {
+        warn!(
+            id = state.shared.id,
+            info_hash = ?state.shared.info_hash,
+            ?addr,
+            "piece={index} cannot be verified yet: its piece layer is not known"
+        );
+        state
+            .lock_write("mark_piece_unverifiable")
+            .get_pieces_mut()?
+            .mark_piece_hash_failed(chunk_info.piece_index);
+        state.new_pieces_notify.notify_waiters();
+        anyhow::bail!("piece {index} cannot be verified: its piece layer is not known")
+    }
+
     match state
         .file_ops()
         .check_piece(chunk_info.piece_index)
         .with_context(|| format!("error checking piece={index}"))?
     {
         true => {
-            {
+            let file_bytes = {
                 let mut g = state.lock_write("mark_piece_downloaded");
-                g.get_pieces_mut()?
-                    .mark_piece_hash_ok(chunk_info.piece_index);
-            }
+                let pieces = g.get_pieces_mut()?;
+                pieces.mark_piece_hash_ok(chunk_info.piece_index);
+                pieces.chunks().file_bytes_in_piece(chunk_info.piece_index)
+            };
 
             // Global piece counters.
             let piece_len = state.lengths.piece_length(chunk_info.piece_index) as u64;
@@ -151,10 +170,12 @@ pub(super) fn write_to_disk(
                 // This counter is used to compute "is_finished", so using
                 // stronger ordering.
                 .fetch_add(1, Ordering::Release);
+            // Padding is not part of what we have, like in the chunk
+            // tracker's progress.
             state
                 .stats
                 .have_bytes
-                .fetch_add(piece_len, Ordering::Relaxed);
+                .fetch_add(file_bytes, Ordering::Relaxed);
             #[allow(clippy::cast_possible_truncation)]
             state.stats.total_piece_download_ms.fetch_add(
                 full_piece_download_time.as_millis() as u64,
@@ -199,6 +220,15 @@ pub(super) enum Segment {
         end: u64,
     },
     Zeros(u64),
+}
+
+/// Whether a web seed URL is that of a directory holding `name/…`. A v2-only
+/// torrent (BEP 52) has no `length`: one with a single file is told by a `file
+/// tree` that holds nothing but a file called like the torrent.
+fn is_multi_file(has_length: bool, name: &str, files: &[crate::file_info::FileInfo]) -> bool {
+    let single_v2 =
+        matches!(files, [f] if f.relative_filename.as_path() == std::path::Path::new(name));
+    !has_length && !single_v2
 }
 
 /// Work out which HTTP requests make up bytes `[offset, offset + len)` of the
@@ -308,7 +338,9 @@ fn reserve(state: &TorrentStateLive, addr: PeerHandle) -> Option<ValidPieceIndex
         priority_pieces: state.streams.iter_next_pieces(&state.lengths),
         file_priorities,
         file_infos: &state.metadata.file_infos,
-        peer_has_piece: |_| true,
+        // A piece whose expected hash is not known yet (BEP 52: its file's piece
+        // layer is still being fetched from peers) could not be checked.
+        peer_has_piece: |p| state.metadata.info.can_verify_piece(p),
         can_steal: |_| false,
     }) {
         AcquireResult::Reserved(p) => Some(p),
@@ -343,7 +375,11 @@ async fn one_piece(
         let offset = state.lengths.piece_offset(piece);
         let info = state.info();
         let name = info.name().map(|n| n.into_owned()).unwrap_or_default();
-        let multi = info.info().length.is_none();
+        let multi = is_multi_file(
+            info.info().length.is_some(),
+            &name,
+            &state.metadata.file_infos,
+        );
         let segments = plan(base, &name, multi, &state.metadata.file_infos, offset, len)?;
         let mut buf: Vec<u8> = Vec::with_capacity(len as usize);
         for seg in segments {
@@ -544,6 +580,16 @@ mod tests {
                 end: 29
             }]
         );
+    }
+
+    #[test]
+    fn a_v2_single_file_torrent_is_told_by_its_file_tree() {
+        let one = [file("a.iso", 0, 100, false)];
+        assert!(!is_multi_file(true, "whatever", &one));
+        assert!(!is_multi_file(false, "a.iso", &one));
+        assert!(is_multi_file(false, "dir", &one));
+        let two = [file("a.iso", 0, 100, false), file("b", 128, 5, false)];
+        assert!(is_multi_file(false, "a.iso", &two));
     }
 
     #[test]

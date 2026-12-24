@@ -154,8 +154,17 @@ impl TorrentStateInitializing {
                     })
                     .enumerate()
                 {
-                    if !matches!(fo.check_piece(piece_id), Ok(true)) {
-                        return true;
+                    // check_piece() answers Ok(false) for a piece whose hash doesn't
+                    // match: that piece is as wrong as one that can't be read. A v2
+                    // piece whose layer is not known, or a hybrid piece whose v1 and
+                    // v2 hashes disagree, is an error.
+                    match fo.check_piece(piece_id) {
+                        Ok(true) => {}
+                        Ok(false) => return true,
+                        Err(e) => {
+                            warn!(id = ?self.shared.id, piece = piece_id.get(), "error reading a piece the bitfield claims: {e:#}");
+                            return true;
+                        }
                     }
 
                     #[allow(clippy::cast_possible_truncation)]
@@ -242,7 +251,7 @@ impl TorrentStateInitializing {
         let chunk_tracker = ChunkTracker::new(
             have_pieces.into_dyn(),
             selected_pieces,
-            *self.metadata.lengths(),
+            self.metadata.lengths().clone(),
             &self.metadata.file_infos,
         )
         .context("error creating chunk tracker")?;
