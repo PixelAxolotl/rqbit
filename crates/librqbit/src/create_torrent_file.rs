@@ -217,7 +217,7 @@ pub async fn create_torrent<'a>(
     options: CreateTorrentOptions<'a>,
     spawner: &BlockingSpawner,
 ) -> anyhow::Result<CreateTorrentResult> {
-    let trackers = options
+    let trackers: Vec<_> = options
         .trackers
         .iter()
         .map(|t| ByteBufOwned::from(t.as_bytes()))
@@ -227,7 +227,11 @@ pub async fn create_torrent<'a>(
     Ok(CreateTorrentResult {
         meta: TorrentMetaV1Owned {
             announce: None,
-            announce_list: vec![trackers],
+            announce_list: if trackers.is_empty() {
+                vec![]
+            } else {
+                vec![trackers]
+            },
             info: WithRawBytes {
                 data: res.info,
                 raw_bytes: ByteBufOwned(bytes),
@@ -248,7 +252,7 @@ pub async fn create_torrent<'a>(
 mod tests {
     use librqbit_core::torrent_metainfo::torrent_from_bytes;
 
-    use crate::{create_torrent, spawn_utils::BlockingSpawner};
+    use crate::{CreateTorrentOptions, create_torrent, spawn_utils::BlockingSpawner};
 
     #[tokio::test]
     async fn test_create_torrent() {
@@ -267,5 +271,16 @@ mod tests {
 
         let deserialized = torrent_from_bytes(&bytes).unwrap();
         assert_eq!(torrent.info_hash(), deserialized.info_hash);
+
+        // No trackers: not a list with an empty tier.
+        assert!(deserialized.announce_list.is_empty());
+        let options = CreateTorrentOptions {
+            trackers: vec!["http://a/announce".into()],
+            ..Default::default()
+        };
+        let torrent = create_torrent(dir.path(), options, &BlockingSpawner::new(1))
+            .await
+            .unwrap();
+        assert_eq!(torrent.meta.announce_list.len(), 1);
     }
 }
