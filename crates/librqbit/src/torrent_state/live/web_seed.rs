@@ -460,11 +460,14 @@ async fn fetcher(
     _guard: RunningGuard,
 ) -> crate::Result<()> {
     let addr: PeerHandle = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), slot);
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| crate::Error::Anyhow(e.into()))?;
+    // The session's client, so requests keep to its bound adapter and proxy.
+    let Some(client) = state
+        .upgrade()
+        .and_then(|s| s.torrent().session.upgrade())
+        .map(|s| s.web_seed_client.clone())
+    else {
+        return Ok(());
+    };
     let counters = AtomicPeerCounters::default();
     let mut failures = 0u32;
     loop {

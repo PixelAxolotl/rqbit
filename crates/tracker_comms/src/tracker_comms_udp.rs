@@ -268,6 +268,7 @@ impl UdpTrackerClient {
     pub async fn new(
         cancel_token: CancellationToken,
         bind_device: Option<&BindDevice>,
+        listen_ip: IpAddr,
     ) -> anyhow::Result<Self> {
         let bind = |ip: IpAddr| {
             let addr = SocketAddr::new(ip, 0);
@@ -281,12 +282,13 @@ impl UdpTrackerClient {
             .with_context(|| format!("error creating UDP socket at {addr}"))
         };
         // Systems with IPv6 turned off can't create the dual-stack socket.
-        let sock = match bind(Ipv6Addr::UNSPECIFIED.into()) {
+        let sock = match bind(listen_ip) {
             Ok(sock) => sock,
-            Err(e) => {
+            Err(e) if listen_ip == IpAddr::from(Ipv6Addr::UNSPECIFIED) => {
                 debug!("no dual-stack UDP socket, falling back to IPv4: {e:#}");
                 bind(Ipv4Addr::UNSPECIFIED.into())?
             }
+            Err(e) => return Err(e),
         };
 
         let client = Self {

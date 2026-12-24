@@ -466,6 +466,19 @@ impl ManagedTorrent {
 
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
+                                    // What was asked last wins: the torrent
+                                    // may have been paused or resumed while it
+                                    // was being checked.
+                                    let start_paused = g.paused || init.is_pause_requested();
+                                    g.paused = start_paused;
+                                    // A resume during the check had no torrent
+                                    // to give its peer stream to.
+                                    let peer_rx = match peer_rx {
+                                        None if !start_paused => {
+                                            session.make_peer_rx_managed_torrent(&t, true)
+                                        }
+                                        other => other,
+                                    };
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
                                 }
                                 Err(err) => {

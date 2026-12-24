@@ -92,29 +92,73 @@ impl SocksProxyConfig {
         })
     }
 
+    /// The device to reach the proxy through: none for a proxy on this
+    /// machine, which binding would cut off.
+    fn device<'a>(&self, bind_device: Option<&'a BindDevice>) -> Option<&'a BindDevice> {
+        bind_device.filter(|_| !is_loopback_host(&self.host))
+    }
+
+    /// Open the TCP connection to the proxy out of `bind_device`.
+    async fn bound_stream(
+        &self,
+        bind_device: &BindDevice,
+    ) -> tokio_socks::Result<tokio::net::TcpStream> {
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        let mut addrs: Vec<SocketAddr> =
+            tokio::net::lookup_host((host, self.port)).await?.collect();
+        addrs.sort_by_key(|a| a.is_ipv6());
+        let mut last = std::io::Error::other("the proxy host has no address");
+        for addr in addrs {
+            let opts = ConnectOpts {
+                source_port: None,
+                bind_device: Some(bind_device),
+            };
+            match librqbit_dualstack_sockets::tcp_connect(addr, opts).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = std::io::Error::other(e),
+            }
+        }
+        Err(last.into())
+    }
+
     async fn connect(
         &self,
         addr: SocketAddr,
+        bind_device: Option<&BindDevice>,
     ) -> tokio_socks::Result<(
         impl tokio::io::AsyncRead + Unpin + 'static,
         impl tokio::io::AsyncWrite + Unpin + 'static,
     )> {
-        let proxy_addr = (self.host.as_str(), self.port);
+        use tokio_socks::tcp::Socks5Stream;
+
+        let socket = match self.device(bind_device) {
+            Some(bd) => self.bound_stream(bd).await?,
+            None => tokio::net::TcpStream::connect((self.host.as_str(), self.port)).await?,
+        };
 
         let stream = if let Some((username, password)) = self.username_password.as_ref() {
-            tokio_socks::tcp::Socks5Stream::connect_with_password(
-                proxy_addr,
+            Socks5Stream::connect_with_password_and_socket(
+                socket,
                 addr,
                 username.as_str(),
                 password.as_str(),
             )
             .await?
         } else {
-            tokio_socks::tcp::Socks5Stream::connect(proxy_addr, addr).await?
+            Socks5Stream::connect_with_socket(socket, addr).await?
         };
 
         Ok(tokio::io::split(stream))
     }
+}
+
+/// Whether a URL host names this machine.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 gen_stats!(SingleStatAtomic SingleStatSnapshot, [
@@ -249,7 +293,11 @@ impl StreamConnector {
 
         if let Some(proxy) = self.proxy_config.as_ref() {
             let (r, w) = self
-                .with_stat(ConnectionKind::Socks, addr.is_ipv6(), proxy.connect(addr))
+                .with_stat(
+                    ConnectionKind::Socks,
+                    addr.is_ipv6(),
+                    proxy.connect(addr, self.bind_device.as_ref()),
+                )
                 .await?;
             debug!(?addr, "connected through SOCKS5");
             return Ok((
@@ -350,6 +398,33 @@ impl StreamConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_proxies_are_recognized() {
+        for host in ["127.0.0.1", "127.8.9.1", "localhost", "LocalHost", "[::1]"] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in ["10.0.0.1", "proxy.example", "[2001:db8::1]", "0.0.0.0"] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+    }
+
+    /// A proxy off this machine is reached through the bound device (one that
+    /// has no route to it here), a proxy on this machine is not.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn socks_proxy_connections_use_the_bound_device() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        let lo = BindDevice::new_from_name("lo").unwrap();
+        let local = SocksProxyConfig::parse(&format!("socks5://127.0.0.1:{port}")).unwrap();
+        assert!(local.device(Some(&lo)).is_none());
+        let remote = SocksProxyConfig::parse("socks5://192.0.2.1:1080").unwrap();
+        assert!(remote.device(Some(&lo)).is_some());
+        // Nothing outside loopback is reachable through "lo".
+        let res = tokio::time::timeout(Duration::from_secs(2), remote.bound_stream(&lo)).await;
+        assert!(!matches!(res, Ok(Ok(_))));
+    }
 
     #[test]
     fn test_parse_socks5() {
