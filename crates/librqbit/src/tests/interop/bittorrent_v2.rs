@@ -167,18 +167,22 @@ async fn rqbit_downloads_from_libtorrent(hybrid: bool, magnet: bool) -> anyhow::
     completed(&handle, WAIT).await?;
     files.assert_equal_to(&out);
     let live = handle.live().context("not live")?;
+    let have_layers = || {
+        let metadata = handle.metadata.load();
+        metadata
+            .as_ref()
+            .is_some_and(|m| m.info.has_all_piece_layers())
+    };
+    // The pieces of a hybrid torrent do not wait for their layers.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while hybrid && !have_layers() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     ensure!(
         live.hash_requests_sent() >= 1,
         "the piece layers were never asked of libtorrent"
     );
-    ensure!(
-        handle
-            .metadata
-            .load()
-            .as_ref()
-            .is_some_and(|m| m.info.has_all_piece_layers()),
-        "the piece layers were not learned"
-    );
+    ensure!(have_layers(), "the piece layers were not learned");
 
     lt.send(&json!({"cmd": "quit"})).await?;
     let uploaded = lt.expect("uploaded", WAIT).await?;

@@ -548,13 +548,18 @@ fn test_known_piece_layers_allows_missing_ones() {
             .lengths()
             .validate_piece_index(big.first_piece)
             .unwrap();
-        assert!(!info.can_verify_piece(piece));
-        assert!(info.piece_verifier(piece).is_none());
+        // A hybrid torrent has the SHA-1 hashes: a v1-only swarm never gives the layers.
+        assert_eq!(info.can_verify_piece(piece), hybrid);
+        match info.piece_verifier(piece) {
+            Some(v) => assert!(hybrid && v.checks_v1() && !v.checks_v2()),
+            None => assert!(!hybrid),
+        }
 
         // Learning the layer makes its pieces verifiable.
         let layer = expected.piece_layer(missing[0]).unwrap().to_vec();
         assert!(info.set_piece_layer(missing[0], &layer).unwrap());
         assert!(info.can_verify_piece(piece));
+        assert!(info.piece_verifier(piece).unwrap().checks_v2());
 
         // A bad entry is still an error.
         let mut t = full.clone();

@@ -508,3 +508,22 @@ async fn test_v2_fetched_piece_layers_survive_a_restart() -> anyhow::Result<()> 
     })
     .await
 }
+
+/// A hybrid torrent without piece layers (it came from a magnet link, and no peer gave them)
+/// is checked with its SHA-1 hashes: its data is found complete with no peer at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_hybrid_without_piece_layers_is_checked_by_v1_hashes() -> anyhow::Result<()> {
+    run(async {
+        let files = V2Files::random(&[("a.bin", 5 * PIECE_LEN as usize + 11), ("b", 1000)], 34);
+        let dir = TempDir::with_prefix("rqbit_hybrid_no_layers")?;
+        files.write_to(dir.path());
+        let session = new_session(dir.path(), SessionSetup::default()).await?;
+        let stripped = without_piece_layers(&files, "hybrid", true);
+        let handle = add(&session, stripped, dir.path(), vec![]).await?;
+        completed(&handle, Duration::from_secs(20)).await?;
+        assert!(!have_all_piece_layers(&handle));
+        session.stop().await;
+        Ok(())
+    })
+    .await
+}

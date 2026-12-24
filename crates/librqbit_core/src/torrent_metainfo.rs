@@ -492,18 +492,15 @@ impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
         Err(Error::V2MissingPieceLayersEntry(name))
     }
 
-    /// True if the piece's expected hash is known (v1 torrents, files up to
-    /// one piece, files whose piece layer is known).
+    /// True if a hash to check the piece with is known: always for v1 and
+    /// hybrid torrents (SHA-1), and for v2-only ones in files up to one piece
+    /// and files whose piece layer is known.
     pub fn can_verify_piece(&self, piece: ValidPieceIndex) -> bool {
-        match self.v2_file_for_piece(piece) {
-            Some((pos, f)) => {
+        self.version.has_v1()
+            || self.v2_file_for_piece(piece).is_some_and(|(pos, f)| {
                 !f.has_piece_layer(self.lengths.default_piece_length())
                     || self.piece_layer(pos).is_some()
-            }
-            // v1 torrents, and pieces of hybrid torrents that hold nothing
-            // but padding: SHA-1 alone.
-            None => self.version.has_v1(),
-        }
+            })
     }
 
     /// Set the piece layer of the file at `file` in [`Self::v2_files`] (and of
@@ -601,8 +598,10 @@ impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
     }
 
     /// A verifier for one piece: SHA-1 for v1, the merkle hash for v2, both
-    /// for hybrid torrents. None if the expected hash is not known (v2 file
-    /// whose piece layer is missing, v1 torrent without the piece's hash).
+    /// for hybrid torrents (SHA-1 alone while the piece layer of the file is
+    /// missing: a v1-only swarm can never give it). None if no expected hash is
+    /// known (v2-only file whose piece layer is missing, v1 torrent without the
+    /// piece's hash).
     #[cfg(any(feature = "sha1-ring", feature = "sha1-crypto-hash"))]
     pub fn piece_verifier(
         &self,
@@ -624,7 +623,9 @@ impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
                 .checked_sub(in_file * u64::from(pl))?
                 .min(u64::from(pl));
             let (expected, leaves) = if f.has_piece_layer(pl) {
-                let layer = self.piece_layer(pos)?;
+                let Some(layer) = self.piece_layer(pos) else {
+                    return self.version.has_v1().then_some(verifier);
+                };
                 (
                     *layer.get(usize::try_from(in_file).ok()?)?,
                     u64::from(pl / merkle::BLOCK_SIZE),

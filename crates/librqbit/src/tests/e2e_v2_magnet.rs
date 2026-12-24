@@ -95,7 +95,9 @@ async fn test_v2_magnets_download_and_survive_a_restart() -> anyhow::Result<()> 
             assert_eq!(handle.info_hash_v2(), Some(v2), "{case}");
             completed(&handle, Duration::from_secs(60)).await?;
             files.assert_equal_to(&out);
-            assert!(have_all_piece_layers(&handle), "{case}");
+            // The pieces of a hybrid torrent do not wait for their layers; the stored
+            // torrent gets them all the same.
+            assert!(hybrid || have_all_piece_layers(&handle), "{case}");
             wait_for_stored_layers(&persistence, Duration::from_secs(10)).await?;
             client.stop().await;
             drop(handle);
