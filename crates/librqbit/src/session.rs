@@ -873,6 +873,13 @@ impl Session {
             } else {
                 Ipv6Addr::UNSPECIFIED.into()
             });
+            // With trackers off nothing is ever sent, so keep the socket off the
+            // network: the VPN kill switch starts this way without an adapter.
+            let udp_tracker_ip = if opts.disable_trackers {
+                Ipv4Addr::LOCALHOST.into()
+            } else {
+                udp_tracker_ip
+            };
             let udp_tracker_client =
                 UdpTrackerClient::new(token.clone(), bind_device.as_ref(), udp_tracker_ip)
                     .await
