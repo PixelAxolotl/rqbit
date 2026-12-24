@@ -3,7 +3,10 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -518,7 +521,10 @@ async fn test_e2e_v2_corrupted_block_is_redownloaded() -> anyhow::Result<()> {
                         data[0] ^= 1;
                         corrupted = Some(index);
                     }
-                    peer.piece(index, begin, &data).await?;
+                    // The client may have hung up on the corrupted piece by now.
+                    if peer.piece(index, begin, &data).await.is_err() {
+                        break;
+                    }
                 }
                 Recv::Msg(_) => {}
                 Recv::Closed => break,
@@ -550,6 +556,224 @@ async fn test_e2e_v2_corrupted_block_is_redownloaded() -> anyhow::Result<()> {
         completed(&handle, Duration::from_secs(60)).await?;
         files.assert_equal_to(client_dir.path());
         client.stop().await;
+        seeder.stop().await;
+        Ok(())
+    })
+    .await
+}
+
+/// Whether the session holds each piece of `handle`, by index.
+fn have_all(handle: &ManagedTorrentHandle, num_pieces: u32) -> Vec<bool> {
+    (0..num_pieces).map(|p| have(handle, p)).collect()
+}
+
+/// An HTTP server with the files of `files` under `/seed/<name>/`, answering
+/// one range request per connection. The first answer for `corrupt_once` has a
+/// wrong byte. Returns the web seed URL and the count of body bytes sent.
+async fn web_seed_for(
+    files: &V2Files,
+    name: &str,
+    corrupt_once: Option<&str>,
+) -> anyhow::Result<(String, Arc<AtomicU64>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let base = url::Url::parse(&format!("http://{}/seed/", listener.local_addr()?))?;
+    let mut contents = std::collections::HashMap::new();
+    for (path, content) in &files.files {
+        let url = base.join(&format!("{name}/{path}"))?;
+        contents.insert(url.path().to_owned(), content.clone());
+    }
+    let mut corrupt = match corrupt_once {
+        Some(path) => Some(base.join(&format!("{name}/{path}"))?.path().to_owned()),
+        None => None,
+    };
+    let sent = Arc::new(AtomicU64::new(0));
+    let counter = sent.clone();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                match conn.read_u8().await {
+                    Ok(b) => req.push(b),
+                    Err(_) => break,
+                }
+            }
+            let req = String::from_utf8_lossy(&req).to_lowercase();
+            let range = req.lines().find_map(|l| {
+                let (from, to) = l.strip_prefix("range: bytes=")?.split_once('-')?;
+                Some((from.parse::<usize>().ok()?, to.parse::<usize>().ok()?))
+            });
+            let path = req.split(' ').nth(1).unwrap_or_default();
+            let entry = contents
+                .iter()
+                .find(|(p, _)| p.to_lowercase() == path)
+                .zip(range)
+                .and_then(|((p, c), (from, to))| Some((p, c.get(from..=to)?.to_vec())));
+            let reply = match entry {
+                Some((path, mut body)) => {
+                    if corrupt.as_ref() == Some(path) {
+                        corrupt = None;
+                        body[0] ^= 1;
+                    }
+                    counter.fetch_add(body.len() as u64, Ordering::Relaxed);
+                    let mut reply = format!(
+                        "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    reply.extend_from_slice(&body);
+                    reply
+                }
+                None => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_vec(),
+            };
+            let _ = conn.write_all(&reply).await;
+        }
+    });
+    Ok((base.to_string(), sent))
+}
+
+/// A web seed alone downloads v2-only and hybrid torrents: every piece is
+/// checked with the hashes of its version, and the byte ranges asked for
+/// follow the per-file pieces of the v2 layout (short last pieces, no bytes
+/// between files) and skip the padding of the hybrid v1 layout. A piece that
+/// fails its check is downloaded again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_v2_and_hybrid_from_web_seed() -> anyhow::Result<()> {
+    run(async {
+        for (hybrid, name, corrupt) in [
+            (false, "v2ws", None),
+            (true, "hybridws", None),
+            (false, "v2wsbad", Some("dir/small.bin")),
+        ] {
+            let files = sample_files(4);
+            let torrent = Bytes::from(files.torrent(name, PIECE_LEN, hybrid).to_bytes());
+            let info_hash = torrent_from_bytes(&torrent)?.info_hash;
+            let (url, sent) = web_seed_for(&files, name, corrupt).await?;
+
+            let dir = TempDir::with_prefix("rqbit_v2_web_seed")?;
+            let session = new_session(dir.path(), SessionSetup::default()).await?;
+            session.set_web_seeds(info_hash, vec![url]);
+            session.set_web_seeds_enabled(true);
+            let out = dir.path().join("out");
+            let handle = add(&session, torrent, &out, vec![]).await?;
+            completed(&handle, Duration::from_secs(60))
+                .await
+                .context(name)?;
+            files.assert_equal_to(&out);
+            // Every byte of the files was asked for exactly once, and nothing
+            // else, save for the one file whose only piece came broken.
+            let again = if corrupt.is_some() { 1000 } else { 0 };
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                files.total_len() + again,
+                "{name}"
+            );
+            session.stop().await;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The fastresume bitfield of a v2-only torrent is sampled with merkle checks:
+/// a stored bitfield that claims a piece the data no longer matches is
+/// distrusted, the torrent is checked in full, and only the damaged piece is
+/// missing afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_v2_fastresume_with_damaged_piece_is_rechecked() -> anyhow::Result<()> {
+    run(async {
+        let files = sample_files(7);
+        let torrent = Bytes::from(files.torrent("v2", PIECE_LEN, false).to_bytes());
+        let info_hash: Id20 = torrent_from_bytes(&torrent)?.info_hash;
+        let num_pieces = u32::try_from(files.v2_pieces(PIECE_LEN).len())?;
+
+        let dir = TempDir::with_prefix("rqbit_v2_fastresume")?;
+        let data = dir.path().join("data");
+        let persistence = dir.path().join("session");
+        files.write_to(&data);
+        let setup = || SessionSetup {
+            persistence: Some(persistence.clone()),
+            ..Default::default()
+        };
+        let session = new_session(&data, setup()).await?;
+        let handle = add(&session, torrent, &data, vec![]).await?;
+        completed(&handle, Duration::from_secs(20)).await?;
+        session.stop().await;
+        drop(handle);
+        drop(session);
+
+        // "dir/small.bin" is piece 6, the only piece of its file: the
+        // fastresume sample always checks it.
+        let small = data.join("dir/small.bin");
+        let mut content = std::fs::read(&small)?;
+        content[0] ^= 0xff;
+        std::fs::write(&small, content)?;
+        let session = new_session(&data, setup()).await?;
+        let handle = session
+            .get(TorrentIdOrHash::Hash(info_hash))
+            .context("torrent not restored")?;
+        timeout(Duration::from_secs(20), handle.wait_until_initialized())
+            .await
+            .context("timed out waiting for the check")??;
+        let expected: Vec<bool> = (0..num_pieces).map(|p| p != 6).collect();
+        assert_eq!(have_all(&handle, num_pieces), expected);
+        session.stop().await;
+        Ok(())
+    })
+    .await
+}
+
+/// Encrypted connections (MSE) are keyed by the info hash: a seeder of a
+/// hybrid torrent that requires encryption answers peers that know the torrent
+/// by its v1 hash and peers that know it by its v2 one.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_hybrid_encrypted_with_either_hash() -> anyhow::Result<()> {
+    run(async {
+        use crate::mse::EncryptionPolicy;
+        let files = sample_files(8);
+        let torrent = Bytes::from(files.torrent("hybrid", PIECE_LEN, true).to_bytes());
+        let parsed = torrent_from_bytes(&torrent)?;
+        let v2 = parsed.info_hash_v2.context("no v2 hash")?;
+
+        let seed_dir = TempDir::with_prefix("rqbit_hybrid_mse_seed")?;
+        files.write_to(seed_dir.path());
+        let listen = || SessionSetup {
+            listen: true,
+            ..Default::default()
+        };
+        let seeder = new_session(seed_dir.path(), listen()).await?;
+        seeder.set_encryption(EncryptionPolicy::Require);
+        let handle = add(&seeder, torrent.clone(), seed_dir.path(), vec![]).await?;
+        completed(&handle, Duration::from_secs(20)).await?;
+        let addr = seeder.listen_addr().context("listen addr")?;
+
+        for magnet in [
+            format!("magnet:?xt=urn:btih:{}", parsed.info_hash.as_string()),
+            format!("magnet:?xt=urn:btmh:1220{}", v2.as_string()),
+        ] {
+            let dir = TempDir::with_prefix("rqbit_hybrid_mse_client")?;
+            let client = new_session(dir.path(), SessionSetup::default()).await?;
+            client.set_encryption(EncryptionPolicy::Require);
+            let handle = timeout(
+                Duration::from_secs(30),
+                client.add_torrent(
+                    AddTorrent::from_url(&magnet),
+                    Some(AddTorrentOptions {
+                        output_folder: Some(dir.path().to_str().context("utf-8")?.to_owned()),
+                        overwrite: true,
+                        initial_peers: Some(vec![addr]),
+                        ..Default::default()
+                    }),
+                ),
+            )
+            .await
+            .context("resolving the magnet timed out")??
+            .into_handle()
+            .context("into_handle")?;
+            completed(&handle, Duration::from_secs(60)).await?;
+            files.assert_equal_to(dir.path());
+            client.stop().await;
+        }
         seeder.stop().await;
         Ok(())
     })
