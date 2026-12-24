@@ -167,6 +167,11 @@ impl<BufType: AsRef<[u8]> + Clone> TorrentMetaV1<BufType> {
     }
 }
 
+/// Most pieces accepted in a v2 or hybrid torrent, the same limit as libtorrent. Nothing
+/// else bounds it: a v2 info dictionary of a hundred bytes can claim billions of pieces,
+/// whose layers (32 bytes a piece) and bitfields would take all memory.
+pub const MAX_V2_PIECES: u32 = 0x20_0000;
+
 /// Main torrent information, shared by .torrent files and magnet link contents.
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(bound(
@@ -773,6 +778,9 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
         }
 
         if version.has_v2() {
+            if validated.lengths.total_pieces() > MAX_V2_PIECES {
+                return Err(Error::BadTorrentTooManyPieces);
+            }
             validated.v2 = Some(V2Hashes::new(validated.build_v2_files()?));
         }
 

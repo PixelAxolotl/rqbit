@@ -9,7 +9,7 @@ use crate::{
     Error, Id32,
     lengths::ValidPieceIndex,
     merkle,
-    metainfo_v2::{MAX_FILE_TREE_DEPTH, TorrentVersion},
+    metainfo_v2::{MAX_FILE_TREE_DEPTH, TorrentVersion, V2FileTree, V2FileTreeEntry},
     torrent_metainfo::{TorrentMetaV1, ValidatedTorrentMetaV1Info, torrent_from_bytes},
 };
 
@@ -793,4 +793,28 @@ fn test_v2_piece_layer_learned_later() {
     let mut v = info.piece_verifier(first).unwrap();
     v.update(&content[..16384]);
     assert!(v.finish());
+}
+
+/// A tiny info dictionary cannot claim billions of pieces.
+#[test]
+fn test_reject_too_many_pieces() {
+    let max = u64::from(crate::torrent_metainfo::MAX_V2_PIECES);
+    for (pieces, ok) in [(max, true), (max + 1, false)] {
+        let info = crate::torrent_metainfo::TorrentMetaV1Info::<&[u8]> {
+            name: Some(b"huge"),
+            piece_length: 16384,
+            meta_version: Some(2),
+            file_tree: Some(V2FileTree::new(vec![V2FileTreeEntry {
+                path: vec![b"huge"],
+                length: pieces * 16384,
+                pieces_root: Some(&[1; 32]),
+                attr: None,
+            }])),
+            ..Default::default()
+        };
+        match info.validate() {
+            Ok(_) => assert!(ok),
+            Err(e) => assert!(!ok && matches!(e, Error::BadTorrentTooManyPieces)),
+        }
+    }
 }
