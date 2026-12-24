@@ -109,6 +109,7 @@ impl TorrentStorage for MmapFilesystemStorage {
         self.fs.init(shared, metadata)?;
         let mut mmaps = Vec::new();
         for (idx, file) in self.fs.opened_files.iter().enumerate() {
+            file.open_missing()?;
             let fg = file.lock_write()?;
             fg.set_len(metadata.file_infos[idx].len)
                 .context("mmap storage: error setting length")?;

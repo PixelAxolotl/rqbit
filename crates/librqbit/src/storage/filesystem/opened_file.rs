@@ -170,6 +170,38 @@ impl OpenedFile {
         }
     }
 
+    /// A file that is not there yet; `open_missing` creates it.
+    pub fn new_missing(path: PathBuf) -> Self {
+        Self {
+            file: RwLock::new(OpenedFileLocked {
+                path,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Create the file if it was missing so far. One that appeared since is not
+    /// ours to write to.
+    pub fn open_missing(&self) -> anyhow::Result<()> {
+        if self.file.read().fd.is_some() {
+            return Ok(());
+        }
+        let mut g = self.file.write();
+        // Padding and storage that was taken have no path.
+        if g.fd.is_some() || g.path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(g.path.parent().context("bug: no parent")?)?;
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&g.path)
+            .with_context(|| format!("error creating {:?}", g.path))?;
+        g.fd = Some(file);
+        Ok(())
+    }
+
     pub fn new_dummy() -> Self {
         Self {
             file: RwLock::new(Default::default()),

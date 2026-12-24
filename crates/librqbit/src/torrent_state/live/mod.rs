@@ -116,7 +116,7 @@ use self::{
 
 use super::{
     ManagedTorrentShared, TorrentMetadata,
-    paused::TorrentStatePaused,
+    paused::{TorrentStatePaused, create_empty_files},
     streaming::TorrentStreams,
     utils::{TimedExistence, timeit},
 };
@@ -1048,6 +1048,7 @@ impl TorrentStateLive {
             .lock_write("update_only_files")
             .get_pieces_mut()?
             .update_only_files(&self.metadata.file_infos, only_files)?;
+        create_empty_files(&*self.files, &self.metadata.file_infos, only_files);
         // With the state lock released. A dying peer holds its shard of the peer table
         // while it asks whether the torrent is finished (on_peer_died), so touching the
         // table under the state lock is the reverse order, and the two deadlock.
