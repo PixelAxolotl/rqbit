@@ -805,6 +805,16 @@ impl Session {
                     if let Some(bd) = opts.bind_device_name.as_ref() {
                         b = b.interface(bd);
                     }
+                    // reqwest cannot bind to an interface on Windows, so bind
+                    // the source address. It fails closed once the adapter
+                    // loses that address.
+                    #[cfg(windows)]
+                    if let Some(bd) = opts.bind_device_name.as_ref() {
+                        b = b.local_address(
+                            device_addr(bd)
+                                .with_context(|| format!("no usable address on adapter {bd}"))?,
+                        );
+                    }
                     b
                 };
 
@@ -2022,4 +2032,27 @@ mod tests {
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
     }
+}
+
+/// The adapter's address for outgoing HTTP: IPv4 if it has one, else a global IPv6.
+#[cfg(windows)]
+fn device_addr(name: &str) -> Option<std::net::IpAddr> {
+    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    use std::net::IpAddr;
+    let addrs: Vec<IpAddr> = NetworkInterface::show()
+        .ok()?
+        .into_iter()
+        .filter(|i| i.name.eq_ignore_ascii_case(name))
+        .flat_map(|i| i.addr)
+        .map(|a| a.ip())
+        .filter(|ip| match ip {
+            IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_loopback(),
+            IpAddr::V6(v6) => !v6.is_loopback() && (v6.segments()[0] & 0xffc0) != 0xfe80,
+        })
+        .collect();
+    addrs
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
 }
