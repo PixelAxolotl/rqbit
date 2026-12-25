@@ -4,6 +4,7 @@ mod e2e_fast;
 mod e2e_have;
 mod e2e_idle_peers;
 mod e2e_padded_files;
+mod e2e_start_race;
 mod e2e_stream;
 mod e2e_unselected_files;
 mod e2e_v2;
