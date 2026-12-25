@@ -29,6 +29,9 @@ use crate::{
 pub struct InflightPiece {
     pub peer: PeerHandle,
     pub started: Instant,
+    /// Some blocks had arrived before the current owner got it, so the time it takes says
+    /// little about the owner's speed.
+    pub resumed: bool,
 }
 
 /// Result of attempting to acquire a piece.
@@ -79,6 +82,11 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    // Past owners of pieces that hold blocks from them.
+    past_owners: HashMap<ValidPieceIndex, Vec<PeerHandle>>,
+    // Pieces that failed the hash check with blocks of several peers in them. Their blocks are
+    // not reused again, so that the next failure has one culprit.
+    distrusted: HashSet<ValidPieceIndex>,
     /// Pick queued pieces in order (true) or from a random point in the
     /// queue (false).
     sequential: bool,
@@ -92,6 +100,8 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            past_owners: HashMap::new(),
+            distrusted: HashSet::new(),
             sequential: true,
         }
     }
@@ -182,11 +192,13 @@ impl PieceTracker {
     /// Reserve a piece: remove from queue, add to inflight.
     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
         self.chunks.reserve_needed_piece(piece);
+        let resumed = self.chunks.has_any_chunk(piece);
         self.inflight.insert(
             piece,
             InflightPiece {
                 peer,
                 started: Instant::now(),
+                resumed,
             },
         );
         AcquireResult::Reserved(piece)
@@ -223,7 +235,14 @@ impl PieceTracker {
         }
 
         // Update ownership (piece stays in inflight, just changes owner)
+        if self.distrusted.contains(&piece) {
+            self.forget_blocks(piece);
+        } else {
+            self.remember_owner(piece, old_peer);
+        }
+        let resumed = self.chunks.has_any_chunk(piece);
         let info = self.inflight.get_mut(&piece)?;
+        info.resumed = resumed;
         info.peer = req.peer;
         info.started = Instant::now();
 
@@ -247,11 +266,57 @@ impl PieceTracker {
 
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+        self.past_owners.remove(&piece);
+        self.distrusted.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
+    }
+
+    /// The piece failed its hash check when `finisher` completed it: requeues it. Returns
+    /// whether all its blocks were the finisher's, which is then to blame.
+    pub fn mark_piece_hash_failed_by(
+        &mut self,
+        piece: ValidPieceIndex,
+        finisher: PeerHandle,
+    ) -> bool {
+        let shared = self
+            .past_owners
+            .get(&piece)
+            .is_some_and(|owners| owners.iter().any(|p| *p != finisher));
+        if shared {
+            self.distrusted.insert(piece);
+        }
+        self.mark_piece_hash_failed(piece);
+        !shared
+    }
+
+    /// Drops the blocks of an unfinished piece, to download all of it again.
+    pub fn forget_blocks(&mut self, piece: ValidPieceIndex) {
+        self.past_owners.remove(&piece);
+        self.chunks.clear_chunks(piece);
+    }
+
+    fn remember_owner(&mut self, piece: ValidPieceIndex, owner: PeerHandle) {
+        if self.chunks.has_any_chunk(piece) {
+            let owners = self.past_owners.entry(piece).or_default();
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+    }
+
+    // A piece whose owner gave up on it goes back to the queue.
+    fn requeue(&mut self, piece: ValidPieceIndex, owner: PeerHandle) {
+        if self.distrusted.contains(&piece) {
+            self.forget_blocks(piece);
+        } else {
+            self.remember_owner(piece, owner);
+        }
+        self.chunks.requeue_piece(piece);
     }
 
     /// Mark piece as failed after hash verification failure - requeues the piece.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
+        self.past_owners.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
@@ -271,7 +336,7 @@ impl PieceTracker {
         let count = pieces_to_release.len();
         for piece in pieces_to_release {
             self.inflight.remove(&piece);
-            self.chunks.mark_piece_broken_if_not_have(piece);
+            self.requeue(piece, peer);
         }
         count
     }
@@ -282,7 +347,7 @@ impl PieceTracker {
             return false;
         }
         self.inflight.remove(&piece);
-        self.chunks.mark_piece_broken_if_not_have(piece);
+        self.requeue(piece, peer);
         true
     }
 
@@ -888,5 +953,91 @@ mod tests {
             }
             _ => panic!("Expected Stolen, got {:?}", result),
         }
+    }
+
+    // A tracker of one torrent with 5 pieces of two blocks each.
+    fn two_block_tracker() -> PieceTracker {
+        let lengths = Lengths::new(5 * 32768, 32768).unwrap();
+        let bytes = lengths.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bytes].into_boxed_slice());
+        let selected = BF::from_boxed_slice(vec![0xf8u8; bytes].into_boxed_slice());
+        let chunks =
+            ChunkTracker::new(have.into_dyn(), selected, lengths, &two_block_files()).unwrap();
+        PieceTracker::new(chunks)
+    }
+
+    fn two_block_files() -> FileInfos {
+        vec![crate::file_info::FileInfo {
+            relative_filename: "test.dat".into(),
+            offset_in_torrent: 0,
+            len: 5 * 32768,
+            piece_range: 0..5,
+            attrs: Default::default(),
+        }]
+    }
+
+    fn reserve_first(tracker: &mut PieceTracker, peer: PeerHandle) -> ValidPieceIndex {
+        let file_infos = two_block_files();
+        let file_priorities = make_default_file_priorities(&file_infos);
+        match tracker.acquire_piece(AcquireRequest {
+            peer,
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |p| p.get() == 0,
+            can_steal: |_| true,
+        }) {
+            AcquireResult::Reserved(p) => p,
+            other => panic!("expected Reserved, got {other:?}"),
+        }
+    }
+
+    fn receive(tracker: &mut PieceTracker, piece: ValidPieceIndex, block: u32) {
+        let data = [0u8; 16384];
+        tracker.mark_chunk_downloaded(&Piece::from_data(piece.get(), block * 16384, &data));
+    }
+
+    fn has_blocks(tracker: &PieceTracker, piece: ValidPieceIndex) -> bool {
+        tracker.chunks().has_any_chunk(piece)
+    }
+
+    #[test]
+    fn test_failed_piece_is_blamed_only_on_a_sole_contributor() {
+        let (a, b) = (peer(1), peer(2));
+        let mut tracker = two_block_tracker();
+
+        // All its own, although it gave the piece up once in between.
+        let piece = reserve_first(&mut tracker, a);
+        receive(&mut tracker, piece, 0);
+        tracker.release_pieces_owned_by(a);
+        assert!(has_blocks(&tracker, piece));
+        assert_eq!(reserve_first(&mut tracker, a), piece);
+        tracker.take_inflight(piece);
+        assert!(tracker.mark_piece_hash_failed_by(piece, a));
+        assert!(!has_blocks(&tracker, piece));
+
+        // Another peer's block is in it: nobody is blamed, and from then on its blocks are
+        // not handed on.
+        reserve_first(&mut tracker, a);
+        receive(&mut tracker, piece, 0);
+        tracker.release_pieces_owned_by(a);
+        reserve_first(&mut tracker, b);
+        tracker.take_inflight(piece);
+        assert!(!tracker.mark_piece_hash_failed_by(piece, b));
+        reserve_first(&mut tracker, a);
+        receive(&mut tracker, piece, 0);
+        tracker.release_pieces_owned_by(a);
+        assert!(!has_blocks(&tracker, piece));
+    }
+
+    #[test]
+    fn test_released_piece_with_every_block_starts_over() {
+        let mut tracker = two_block_tracker();
+        let piece = reserve_first(&mut tracker, peer(1));
+        receive(&mut tracker, piece, 0);
+        receive(&mut tracker, piece, 1);
+        tracker.release_pieces_owned_by(peer(1));
+        assert!(!has_blocks(&tracker, piece));
     }
 }

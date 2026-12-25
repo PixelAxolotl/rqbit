@@ -451,11 +451,14 @@ impl ManagedTorrent {
                                 .context("bug: concurrent init semaphore was closed")?;
 
                             let check_result = init.check().await;
+                            // The check counts as running until its result is in the state, both
+                            // under one lock. A resume in between would start a second check,
+                            // which would find the files already taken by this one.
+                            let mut g = t.locked.write();
                             init.finish_check();
 
                             match check_result {
                                 Ok(paused) => {
-                                    let mut g = t.locked.write();
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
                                         debug!(
@@ -489,7 +492,7 @@ impl ManagedTorrent {
                                     }
 
                                     let result = anyhow::anyhow!("{:?}", err);
-                                    t.locked.write().state = ManagedTorrentState::Error(err);
+                                    g.state = ManagedTorrentState::Error(err);
                                     t.state_change_notify.notify_waiters();
                                     Err(result)
                                 }

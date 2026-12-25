@@ -90,6 +90,7 @@ pub(super) fn write_to_disk(
         };
     }
 
+    let mut resumed = false;
     let full_piece_download_time = {
         let mut g = state.lock_write("mark_chunk_downloaded");
         let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
@@ -99,6 +100,10 @@ pub(super) fn write_to_disk(
             Some(ChunkMarkingResult::Completed) => {
                 trace!("piece={} done, will write and checksum", piece.index);
                 // Remove from inflight to prevent others from stealing it during hash check.
+                resumed = g
+                    .get_pieces()?
+                    .get_inflight(chunk_info.piece_index)
+                    .is_some_and(|i| i.resumed);
                 g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
             }
             Some(ChunkMarkingResult::PreviouslyCompleted) => {
@@ -143,11 +148,18 @@ pub(super) fn write_to_disk(
         anyhow::bail!("piece {index} cannot be verified: its piece layer is not known")
     }
 
-    match state
+    let checked = state
         .file_ops()
         .check_piece(chunk_info.piece_index)
-        .with_context(|| format!("error checking piece={index}"))?
-    {
+        .with_context(|| format!("error checking piece={index}"));
+    if checked.is_err() {
+        state
+            .lock_write("mark_piece_unchecked")
+            .get_pieces_mut()?
+            .mark_piece_hash_failed(chunk_info.piece_index);
+        state.new_pieces_notify.notify_waiters();
+    }
+    match checked? {
         true => {
             let file_bytes = {
                 let mut g = state.lock_write("mark_piece_downloaded");
@@ -183,7 +195,7 @@ pub(super) fn write_to_disk(
             );
 
             // Per-peer piece counters.
-            counters.on_piece_completed(piece_len, full_piece_download_time);
+            counters.on_piece_completed(piece_len, (!resumed).then_some(full_piece_download_time));
             state.peers.reset_peer_backoff(addr);
 
             trace!(piece = index, "successfully downloaded and verified");
@@ -197,14 +209,17 @@ pub(super) fn write_to_disk(
                 id = state.shared.id,
                 info_hash = ?state.shared.info_hash,
                 ?addr,
-                "checksum for piece={} did not validate. disconnecting peer.", index
+                "checksum for piece={} did not validate", index
             );
-            state
+            let to_blame = state
                 .lock_write("mark_piece_broken")
                 .get_pieces_mut()?
-                .mark_piece_hash_failed(chunk_info.piece_index);
+                .mark_piece_hash_failed_by(chunk_info.piece_index, addr);
             state.new_pieces_notify.notify_waiters();
-            anyhow::bail!("i am probably a bogus peer. dying.")
+            // Another peer's blocks may be the bad ones. The piece is now downloaded afresh.
+            if to_blame {
+                anyhow::bail!("i am probably a bogus peer. dying.")
+            }
         }
     };
     Ok(())
@@ -343,7 +358,12 @@ fn reserve(state: &TorrentStateLive, addr: PeerHandle) -> Option<ValidPieceIndex
         peer_has_piece: |p| state.metadata.info.can_verify_piece(p),
         can_steal: |_| false,
     }) {
-        AcquireResult::Reserved(p) => Some(p),
+        AcquireResult::Reserved(p) => {
+            // A web seed fetches the whole piece, which is checked once no block is missing.
+            // Blocks left by a peer would still be in place by then.
+            pieces.forget_blocks(p);
+            Some(p)
+        }
         AcquireResult::Stolen { .. } | AcquireResult::NoneAvailable => None,
     }
 }
