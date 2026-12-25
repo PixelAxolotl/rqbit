@@ -288,6 +288,46 @@ impl ChunkTracker {
         self.have.as_slice()[id.get() as usize]
     }
 
+    /// Puts a piece that nobody is downloading anymore back in the queue, keeping the blocks
+    /// that arrived.
+    pub fn requeue_piece(&mut self, index: ValidPieceIndex) {
+        if self.is_piece_have(index) {
+            return;
+        }
+        self.queue_pieces.set(index.get() as usize, true);
+        // All blocks there, yet not verified: with nothing left to request, it would never be
+        // checked again.
+        if self
+            .chunk_status
+            .get(self.lengths.chunk_range(index))
+            .is_some_and(|s| s.all())
+        {
+            self.clear_chunks(index);
+        }
+    }
+
+    pub fn clear_chunks(&mut self, index: ValidPieceIndex) {
+        if self.is_piece_have(index) {
+            return;
+        }
+        if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
+            s.fill(false);
+        }
+    }
+
+    pub fn is_chunk_downloaded(&self, chunk: &ChunkInfo) -> bool {
+        self.chunk_status
+            .get(self.lengths.chunk_range(chunk.piece_index))
+            .and_then(|s| s.get(chunk.chunk_index as usize).map(|b| *b))
+            .unwrap_or(false)
+    }
+
+    pub fn has_any_chunk(&self, index: ValidPieceIndex) -> bool {
+        self.chunk_status
+            .get(self.lengths.chunk_range(index))
+            .is_some_and(|s| s.any())
+    }
+
     pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {
         if self
             .have

@@ -61,6 +61,15 @@ pub trait PeerConnectionHandler {
     fn client_name_and_version(&self) -> &str {
         crate::client_name_and_version()
     }
+    /// How long the peer may send nothing while it owes us nothing. `None`: no longer than
+    /// the read/write timeout.
+    fn idle_timeout(&self) -> Option<Duration> {
+        None
+    }
+    /// Whether the peer owes us blocks: it then has the read/write timeout to send something.
+    fn awaiting_blocks(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -518,7 +527,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             let keep_alive_interval = self
                 .options
                 .keep_alive_interval
-                .unwrap_or_else(|| Duration::from_secs(120));
+                .unwrap_or_else(|| Duration::from_secs(90));
 
             if self.handler.should_send_bitfield() {
                 let len = self
@@ -684,7 +693,16 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         let reader = async move {
             loop {
-                let message = read_buf.read_message(&mut read, rwtimeout).await?;
+                let idle_timeout = || {
+                    self.handler
+                        .idle_timeout()
+                        .map_or(rwtimeout, |t| t.max(rwtimeout))
+                };
+                let message = read_buf
+                    .read_message_or_snubbed(&mut read, idle_timeout, rwtimeout, || {
+                        self.handler.awaiting_blocks()
+                    })
+                    .await?;
                 trace!("received: {:?}", &message);
 
                 if !v2 && message.is_v2() {

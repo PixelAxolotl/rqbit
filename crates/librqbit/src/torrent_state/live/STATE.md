@@ -136,8 +136,9 @@ IN_FLIGHT → QUEUED (for pieces owned by dead peer)
 
 2. `release_pieces_owned_by()`:
    - Removes all entries from `inflight` where `peer == dead_peer_addr`
-   - For each removed piece, calls `chunks.mark_piece_broken_if_not_have(piece)`
-   - This sets `queue_pieces[p] = true` and clears `chunk_status` for piece
+   - For each removed piece, sets `queue_pieces[p] = true`, keeping `chunk_status`, so that
+     only the missing blocks are requested next. It is cleared instead for a piece that failed
+     its hash check with blocks of several peers in it
    - Returns count of released pieces
 
 This maintains the invariant: pieces transition cleanly from IN_FLIGHT → QUEUED.

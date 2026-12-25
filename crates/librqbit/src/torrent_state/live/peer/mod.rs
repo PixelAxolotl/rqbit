@@ -390,6 +390,16 @@ impl LivePeerState {
         }
     }
 
+    /// The peer dropped our requests without saying which (a choke). Blocks it had already
+    /// sent may still arrive.
+    pub fn forget_inflight_requests(&mut self) {
+        #[allow(clippy::cast_possible_truncation)]
+        let forgotten = self.inflight_requests.len() as u32;
+        self.late_cancelled_request_tolerance += forgotten;
+        self.inflight_requests.clear();
+        self.request_slots_changed.notify_waiters();
+    }
+
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;

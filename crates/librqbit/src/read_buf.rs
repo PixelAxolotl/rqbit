@@ -5,7 +5,6 @@ use crate::{
     peer_connection::with_timeout, type_aliases::BoxAsyncReadVectored,
     vectored_traits::AsyncReadVectoredExt,
 };
-use futures::TryFutureExt;
 use peer_binary_protocol::{Handshake, Message, MessageDeserializeError};
 use tokio::io::AsyncReadExt;
 
@@ -152,10 +151,24 @@ impl ReadBuf {
     }
 
     /// Read a message into the buffer, try to deserialize it and call the callback on it.
+    #[cfg(test)]
     pub async fn read_message(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
+    ) -> Result<Message<'_>> {
+        self.read_message_or_snubbed(conn, || timeout, timeout, || false)
+            .await
+    }
+
+    /// Like [`Self::read_message`], but with two limits on silence: `idle_timeout` while the
+    /// peer owes us nothing, and `answer_timeout` while `awaiting` says it does.
+    pub async fn read_message_or_snubbed(
+        &mut self,
+        conn: &mut BoxAsyncReadVectored,
+        idle_timeout: impl Fn() -> Duration,
+        answer_timeout: Duration,
+        awaiting: impl Fn() -> bool,
     ) -> Result<Message<'_>> {
         loop {
             let err = {
@@ -192,13 +205,30 @@ impl ReadBuf {
                                 need_additional_bytes: need_additional_bytes as u16,
                             });
                         }
-                        let size = with_timeout(
-                            "reading",
-                            timeout,
-                            conn.read_vectored(&mut self.unfilled_ioslices())
-                                .map_err(Error::Write),
-                        )
-                        .await?;
+                        let size = {
+                            let mut slices = self.unfilled_ioslices();
+                            let read = conn.read_vectored(&mut slices);
+                            tokio::pin!(read);
+                            // Looked at in steps, as what the peer owes us changes while we wait.
+                            let step = answer_timeout / 10;
+                            let mut idle = Duration::ZERO;
+                            let mut unanswered = Duration::ZERO;
+                            loop {
+                                tokio::select! {
+                                    r = &mut read => break r.map_err(Error::Write)?,
+                                    _ = tokio::time::sleep(step) => {}
+                                }
+                                idle += step;
+                                unanswered = if awaiting() {
+                                    unanswered + step
+                                } else {
+                                    Duration::ZERO
+                                };
+                                if idle >= idle_timeout() || unanswered >= answer_timeout {
+                                    return Err(Error::Timeout("reading"));
+                                }
+                            }
+                        };
                         if size == 0 {
                             return Err(Error::PeerDisconnected);
                         }

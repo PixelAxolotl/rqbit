@@ -21,16 +21,22 @@ pub(crate) struct PeerCountersAtomic {
     pub downloaded_and_checked_pieces: AtomicU32,
     pub downloaded_and_checked_bytes: AtomicU64,
     pub total_piece_download_ms: AtomicU64,
+    // The pieces `total_piece_download_ms` is the time of.
+    pub timed_pieces: AtomicU32,
     pub times_stolen_from_me: AtomicU32,
     pub times_i_stole: AtomicU32,
 }
 
 impl PeerCountersAtomic {
-    pub(crate) fn on_piece_completed(&self, piece_len: u64, elapsed: Duration) {
-        #[allow(clippy::cast_possible_truncation)]
-        let elapsed = elapsed.as_millis() as u64;
-        self.total_piece_download_ms
-            .fetch_add(elapsed, Ordering::Release);
+    /// `elapsed` is `None` for a piece that others had part of: it says nothing about speed.
+    pub(crate) fn on_piece_completed(&self, piece_len: u64, elapsed: Option<Duration>) {
+        if let Some(elapsed) = elapsed {
+            #[allow(clippy::cast_possible_truncation)]
+            let elapsed = elapsed.as_millis() as u64;
+            self.total_piece_download_ms
+                .fetch_add(elapsed, Ordering::Release);
+            self.timed_pieces.fetch_add(1, Ordering::Release);
+        }
         self.downloaded_and_checked_pieces
             .fetch_add(1, Ordering::Release);
         self.downloaded_and_checked_bytes
@@ -38,7 +44,7 @@ impl PeerCountersAtomic {
     }
 
     pub(crate) fn average_piece_download_time(&self) -> Option<Duration> {
-        let downloaded_pieces = self.downloaded_and_checked_pieces.load(Ordering::Acquire);
+        let downloaded_pieces = self.timed_pieces.load(Ordering::Acquire);
         let total_download_time = self.total_piece_download_ms.load(Ordering::Acquire);
         if total_download_time == 0 || downloaded_pieces == 0 {
             return None;

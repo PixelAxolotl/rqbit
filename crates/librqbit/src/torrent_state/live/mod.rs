@@ -270,6 +270,11 @@ impl PeerLimiter {
         }
     }
 
+    fn is_full(&self) -> bool {
+        let state = self.state.lock();
+        state.live >= state.limit
+    }
+
     fn try_acquire(self: &Arc<Self>) -> Option<PeerPermit> {
         let mut state = self.state.lock();
         if state.live >= state.limit {
@@ -1272,6 +1277,13 @@ impl TorrentStateLive {
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 
+/// A peer with nothing to send or ask for is silent but for keep-alives, which come about every
+/// two minutes. Dropping it sooner loses the leechers who have not needed anything from us yet,
+/// and the seeds who have not unchoked us yet.
+const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// The same while every peer slot is taken, so that quiet peers make room for others.
+const PEER_IDLE_TIMEOUT_WHEN_FULL: Duration = Duration::from_secs(30);
+
 struct PeerFlowControl {
     i_am_choked: bool,
     request_window: usize,
@@ -1561,6 +1573,18 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
+    }
+
+    fn idle_timeout(&self) -> Option<Duration> {
+        Some(if self.state.peer_limiter.is_full() {
+            PEER_IDLE_TIMEOUT_WHEN_FULL
+        } else {
+            PEER_IDLE_TIMEOUT
+        })
+    }
+
+    fn awaiting_blocks(&self) -> bool {
+        self.requested_inflight_count().is_some_and(|n| n > 0)
     }
 }
 
@@ -2132,6 +2156,11 @@ impl PeerHandler {
             };
 
             for chunk in self.state.lengths.iter_chunk_infos(next) {
+                // Whoever had the piece before may have sent part of it.
+                if self.has_block(&chunk) {
+                    continue;
+                }
+
                 let request = Request {
                     index: next.get(),
                     begin: chunk.offset,
@@ -2200,7 +2229,28 @@ impl PeerHandler {
 
     fn on_i_am_choked(&self) {
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
+        // BEP 3: a choke throws our requests away. With the Fast extension (BEP 6) the peer
+        // rejects the ones it drops, one by one.
+        if !self.peer_supports_fast() {
+            self.give_back_requests();
+        }
         self.notify_request_slots_changed();
+    }
+
+    /// Forgets what this peer was asked for, so that others (or it, later) can be asked.
+    fn give_back_requests(&self) {
+        self.state
+            .peers
+            .with_live_mut(self.addr, "give_back_requests", |live| {
+                live.forget_inflight_requests()
+            });
+        let released = match self.state.lock_write("give_back_requests").get_pieces_mut() {
+            Ok(pieces) => pieces.release_pieces_owned_by(self.addr),
+            Err(_) => 0,
+        };
+        if released > 0 {
+            self.state.new_pieces_notify.notify_waiters();
+        }
     }
 
     fn on_peer_interested(&self) {
@@ -2389,6 +2439,13 @@ impl PeerHandler {
             .lock_read("owns_piece")
             .get_pieces()
             .is_ok_and(|p| p.is_inflight_by(piece, self.addr))
+    }
+
+    fn has_block(&self, chunk: &ChunkInfo) -> bool {
+        self.state
+            .lock_read("has_block")
+            .get_chunks()
+            .is_ok_and(|c| c.is_chunk_downloaded(chunk))
     }
 
     fn can_send_request(&self, piece: Option<ValidPieceIndex>) -> bool {
