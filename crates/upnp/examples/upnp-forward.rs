@@ -1,4 +1,4 @@
-use librqbit_upnp::UpnpPortForwarder;
+use librqbit_upnp::{PortProtocol, UpnpPortForwarder};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -17,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let port_forwarder = UpnpPortForwarder::new(vec![port], None, None)?;
+    let port_forwarder = UpnpPortForwarder::new(vec![(PortProtocol::Tcp, port)], None, None)?;
 
     port_forwarder.run_forever().await
 }

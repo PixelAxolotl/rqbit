@@ -77,9 +77,25 @@ pub fn get_local_ip_relative_to(
     bail!("couldn't find a local ip address")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortProtocol {
+    Tcp,
+    Udp,
+}
+
+impl std::fmt::Display for PortProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+        })
+    }
+}
+
 async fn forward_port(
     control_url: Url,
     local_ip: IpAddr,
+    protocol: PortProtocol,
     port: u16,
     lease_duration: Duration,
 ) -> anyhow::Result<()> {
@@ -91,7 +107,7 @@ async fn forward_port(
                 <u:AddPortMapping xmlns:u="{SERVICE_TYPE_WAN_IP_CONNECTION}">
                     <NewRemoteHost></NewRemoteHost>
                     <NewExternalPort>{port}</NewExternalPort>
-                    <NewProtocol>TCP</NewProtocol>
+                    <NewProtocol>{protocol}</NewProtocol>
                     <NewInternalPort>{port}</NewInternalPort>
                     <NewInternalClient>{local_ip}</NewInternalClient>
                     <NewEnabled>1</NewEnabled>
@@ -130,7 +146,7 @@ async fn forward_port(
     if !status.is_success() {
         bail!("failed port forwarding: {}", status);
     } else {
-        debug!(%local_ip, port, "successfully port forwarded");
+        debug!(%local_ip, %protocol, port, "successfully port forwarded");
     }
     Ok(())
 }
@@ -383,14 +399,14 @@ impl Default for UpnpPortForwarderOptions {
 }
 
 pub struct UpnpPortForwarder {
-    ports: Vec<u16>,
+    ports: Vec<(PortProtocol, u16)>,
     opts: UpnpPortForwarderOptions,
     bind_device: Option<BindDevice>,
 }
 
 impl UpnpPortForwarder {
     pub fn new(
-        ports: Vec<u16>,
+        ports: Vec<(PortProtocol, u16)>,
         opts: Option<UpnpPortForwarderOptions>,
         bind_device: Option<BindDevice>,
     ) -> anyhow::Result<Self> {
@@ -443,24 +459,37 @@ impl UpnpPortForwarder {
         }
     }
 
-    async fn manage_port(&self, control_url: Url, local_ip: IpAddr, port: u16) -> ! {
+    async fn manage_port(
+        &self,
+        control_url: Url,
+        local_ip: IpAddr,
+        protocol: PortProtocol,
+        port: u16,
+    ) -> ! {
         let lease_duration = self.opts.lease_duration;
         let mut interval = tokio::time::interval(lease_duration / 2);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             interval.tick().await;
-            if let Err(e) = forward_port(control_url.clone(), local_ip, port, lease_duration).await
+            if let Err(e) = forward_port(
+                control_url.clone(),
+                local_ip,
+                protocol,
+                port,
+                lease_duration,
+            )
+            .await
             {
-                warn!("failed to forward port: {e:#}");
+                warn!(%protocol, port, "failed to forward port: {e:#}");
             }
         }
     }
 
     async fn manage_service(&self, control_url: Url, local_ip: IpAddr) -> anyhow::Result<()> {
-        futures::future::join_all(self.ports.iter().cloned().map(|port| {
-            self.manage_port(control_url.clone(), local_ip, port)
-                .instrument(debug_span!("manage_port", port = port))
+        futures::future::join_all(self.ports.iter().cloned().map(|(protocol, port)| {
+            self.manage_port(control_url.clone(), local_ip, protocol, port)
+                .instrument(debug_span!("manage_port", %protocol, port))
         }))
         .await;
         Ok(())
@@ -526,7 +555,35 @@ impl UpnpPortForwarder {
 mod tests {
     use quick_xml::de::from_str;
 
-    use crate::{Device, DeviceList, RootDesc, Service, ServiceList};
+    use crate::{Device, DeviceList, PortProtocol, RootDesc, Service, ServiceList, forward_port};
+
+    #[tokio::test]
+    async fn test_forward_port_asks_for_the_protocol() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (protocol, name) in [(PortProtocol::Tcp, "TCP"), (PortProtocol::Udp, "UDP")] {
+            let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/ctl", router.local_addr().unwrap());
+            let served = async {
+                let (mut stream, _) = router.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !String::from_utf8_lossy(&request).contains("</s:Envelope>") {
+                    let read = stream.read_buf(&mut request).await.unwrap();
+                    assert!(read > 0, "the request ended early");
+                }
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                stream.write_all(answer).await.unwrap();
+                String::from_utf8(request).unwrap()
+            };
+            let lease = std::time::Duration::from_secs(60);
+            let ip = "192.168.1.2".parse().unwrap();
+            let asked = forward_port(url.parse().unwrap(), ip, protocol, 4242, lease);
+            let (request, asked) = tokio::join!(served, asked);
+            asked.unwrap();
+            let expected = format!("<NewProtocol>{name}</NewProtocol>");
+            assert!(request.contains(&expected), "{request}");
+        }
+    }
 
     #[test]
     fn test_parse_root_desc() {

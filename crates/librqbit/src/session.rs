@@ -953,6 +953,13 @@ impl Session {
             });
 
             if let Some(mut listen) = listen_result {
+                let mut protocols = Vec::new();
+                if listen.tcp_socket.is_some() {
+                    protocols.push(librqbit_upnp::PortProtocol::Tcp);
+                }
+                if listen.utp_socket.is_some() {
+                    protocols.push(librqbit_upnp::PortProtocol::Udp);
+                }
                 if let Some(tcp) = listen.tcp_socket.take() {
                     let max_pending_incoming_handshake_checks =
                         listen.max_pending_incoming_handshake_checks;
@@ -991,10 +998,11 @@ impl Session {
                 {
                     info!(port = announce_port, "starting UPnP port forwarder");
                     let bind_device = bind_device.clone();
+                    let ports = protocols.into_iter().map(|p| (p, announce_port)).collect();
                     session.spawn(
                         debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
                         "upnp_forward",
-                        Self::task_upnp_port_forwarder(announce_port, bind_device),
+                        Self::task_upnp_port_forwarder(ports, bind_device),
                     );
                 }
             }
@@ -1209,10 +1217,10 @@ impl Session {
     }
 
     async fn task_upnp_port_forwarder(
-        port: u16,
+        ports: Vec<(librqbit_upnp::PortProtocol, u16)>,
         bind_device: Option<BindDevice>,
     ) -> anyhow::Result<()> {
-        let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?;
+        let pf = librqbit_upnp::UpnpPortForwarder::new(ports, None, bind_device)?;
         pf.run_forever().await
     }
 
