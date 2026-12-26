@@ -228,6 +228,9 @@ impl LayerFetch {
 #[derive(Default)]
 struct FetchState {
     files: Vec<LayerFetch>,
+    // Complete layers taken out of `files` that are being checked and are not `unsaved` yet.
+    // The fetcher must not take itself for done meanwhile.
+    settling: usize,
     // Layers learned since the stored .torrent was last rewritten.
     unsaved: bool,
     saved_at: Option<Instant>,
@@ -370,6 +373,7 @@ impl TorrentStateLive {
             fetch.layer[start..start + fetch.count as usize]
                 .copy_from_slice(&received[..fetch.count as usize]);
             if fetch.is_complete() {
+                g.settling += 1;
                 Some(g.files.swap_remove(pos))
             } else {
                 None
@@ -388,10 +392,13 @@ impl TorrentStateLive {
             .shared
             .spawner
             .block_in_place(|| self.metadata.info.set_piece_layer(fetch.file, &fetch.layer));
+        let mut g = self.hashes.fetch.lock();
+        g.settling -= 1;
         match res {
             Ok(_) => {
                 debug!(file = fetch.file, "learned the piece layer of a file");
-                self.hashes.fetch.lock().unsaved = true;
+                g.unsaved = true;
+                drop(g);
                 // Its pieces can be downloaded now.
                 self.new_pieces_notify.notify_waiters();
             }
@@ -399,7 +406,7 @@ impl TorrentStateLive {
                 // Every chunk was checked against the root, so this is a bug; start over.
                 warn!(file = fetch.file, error = ?e, "fetched piece layer does not check");
                 if let Some(fetch) = LayerFetch::new(&self.metadata.info, fetch.file) {
-                    self.hashes.fetch.lock().files.push(fetch);
+                    g.files.push(fetch);
                 }
             }
         }
@@ -516,7 +523,7 @@ impl TorrentStateLive {
             self.schedule_hash_requests(now);
             let (missing, save) = {
                 let g = self.hashes.fetch.lock();
-                let missing = !g.files.is_empty();
+                let missing = !g.files.is_empty() || g.settling > 0;
                 let save = g.unsaved
                     && (!missing
                         || g.saved_at
