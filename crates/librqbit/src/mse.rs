@@ -707,10 +707,7 @@ mod tests {
             let (mut x, mut y) = (a % mm, b);
             while y > 0 {
                 if y & 1 == 1 {
-                    want = ((want as u128) + x) % mm;
-                    if want < x && x != 0 && want + mm < want {
-                        unreachable!();
-                    }
+                    want = (want + x) % mm;
                 }
                 x = (x + x) % mm;
                 y >>= 1;
