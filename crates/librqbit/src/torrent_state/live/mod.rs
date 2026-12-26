@@ -1588,6 +1588,18 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 }
 
+/// With nobody connected a download can't move, so don't sit out the long steps
+/// of the backoff: a lone seeder that was briefly away would cost an hour.
+const MAX_RETRY_DELAY_WITHOUT_PEERS: Duration = Duration::from_secs(60);
+
+fn retry_delay(backoff: Duration, live_peers: usize) -> Duration {
+    if live_peers == 0 {
+        backoff.min(MAX_RETRY_DELAY_WITHOUT_PEERS)
+    } else {
+        backoff
+    }
+}
+
 impl PeerHandler {
     fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
         let peers = &self.state.peers;
@@ -1690,6 +1702,7 @@ impl PeerHandler {
         drop(pe);
 
         if let Some(dur) = backoff {
+            let dur = retry_delay(dur, self.state.peers.stats().live as usize);
             if cfg!(feature = "_disable_reconnect_test") {
                 return Ok(());
             }
@@ -2583,5 +2596,26 @@ mod peer_limiter_tests {
         tokio::task::yield_now().await;
         drop(held);
         assert!(waiting.await.expect("join"));
+    }
+}
+
+#[cfg(test)]
+mod retry_delay_tests {
+    use super::*;
+
+    #[test]
+    fn long_backoff_is_capped_while_nobody_is_connected() {
+        assert_eq!(
+            retry_delay(Duration::from_secs(360), 0),
+            MAX_RETRY_DELAY_WITHOUT_PEERS
+        );
+    }
+
+    #[test]
+    fn short_backoff_and_connected_swarms_are_left_alone() {
+        let short = Duration::from_secs(10);
+        assert_eq!(retry_delay(short, 0), short);
+        let long = Duration::from_secs(360);
+        assert_eq!(retry_delay(long, 3), long);
     }
 }
