@@ -344,7 +344,8 @@ fn reserve(state: &TorrentStateLive, addr: PeerHandle) -> Option<ValidPieceIndex
     } = &mut **g;
     let pieces = pieces.as_mut()?;
     if let Some(session) = state.torrent().session.upgrade() {
-        pieces.set_sequential(session.sequential());
+        let own = state.torrent().options.sequential;
+        pieces.set_sequential(own.unwrap_or_else(|| session.sequential()));
     }
     match pieces.acquire_piece(AcquireRequest {
         peer: addr,

@@ -306,6 +306,9 @@ pub struct AddTorrentOptions {
     /// Max concurrent connected peers.
     pub peer_limit: Option<usize>,
 
+    /// Download this torrent's pieces in order (or not), whatever the session is set to.
+    pub sequential: Option<bool>,
+
     /// This is used to restore the session from serialized state.
     pub preferred_id: Option<usize>,
 
@@ -1596,6 +1599,7 @@ impl Session {
                 peer_id: self.peer_id,
                 storage_factory,
                 options: ManagedTorrentOptions {
+                    sequential: opts.sequential,
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,

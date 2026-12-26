@@ -121,6 +121,8 @@ pub(crate) struct ManagedTorrentOptions {
     pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
     pub peer_limit: AtomicUsize,
+    /// Piece order chosen for this torrent; `None` follows the session's setting.
+    pub sequential: Option<bool>,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }
