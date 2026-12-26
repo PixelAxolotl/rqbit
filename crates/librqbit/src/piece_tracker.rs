@@ -125,6 +125,8 @@ impl PieceTracker {
         for piece in self.inflight.into_keys() {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
+        // A piece leaves inflight when its last block arrives, before its hash check.
+        self.chunks.requeue_unchecked_pieces();
         self.chunks
     }
 
@@ -1000,6 +1002,34 @@ mod tests {
 
     fn has_blocks(tracker: &PieceTracker, piece: ValidPieceIndex) -> bool {
         tracker.chunks().has_any_chunk(piece)
+    }
+
+    #[test]
+    fn test_into_chunks_requeues_a_piece_whose_hash_check_was_running() {
+        let mut tracker = two_block_tracker();
+        let piece = reserve_first(&mut tracker, peer(1));
+        receive(&mut tracker, piece, 0);
+        receive(&mut tracker, piece, 1);
+        assert!(tracker.take_inflight(piece).is_some());
+
+        // Paused before the check ended, then started again.
+        let mut tracker = PieceTracker::new(tracker.into_chunks());
+        assert!(!has_blocks(&tracker, piece));
+        assert_eq!(reserve_first(&mut tracker, peer(2)), piece);
+    }
+
+    #[test]
+    fn test_into_chunks_keeps_a_checked_piece() {
+        let mut tracker = two_block_tracker();
+        let piece = reserve_first(&mut tracker, peer(1));
+        receive(&mut tracker, piece, 0);
+        receive(&mut tracker, piece, 1);
+        tracker.take_inflight(piece);
+        tracker.mark_piece_hash_ok(piece);
+
+        let chunks = tracker.into_chunks();
+        assert!(chunks.is_piece_have(piece));
+        assert!(chunks.has_any_chunk(piece));
     }
 
     #[test]

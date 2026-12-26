@@ -306,6 +306,25 @@ impl ChunkTracker {
         }
     }
 
+    /// Requeues every piece that has all its blocks but is not marked as had: its hash check
+    /// was still running, and the result will not reach this tracker any more.
+    pub fn requeue_unchecked_pieces(&mut self) {
+        let lengths = self.lengths.clone();
+        for piece in lengths.iter_piece_infos() {
+            let index = piece.piece_index;
+            let complete = self
+                .chunk_status
+                .get(lengths.chunk_range(index))
+                .is_some_and(|s| s.all());
+            if complete && !self.is_piece_have(index) {
+                self.clear_chunks(index);
+                if self.selected[index.get_usize()] {
+                    self.queue_pieces.set(index.get_usize(), true);
+                }
+            }
+        }
+    }
+
     pub fn clear_chunks(&mut self, index: ValidPieceIndex) {
         if self.is_piece_have(index) {
             return;

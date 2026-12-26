@@ -1039,6 +1039,10 @@ impl TorrentStateLive {
         // It should be impossible to make a fatal error after pausing.
         g.fatal_errors_tx.take();
 
+        // Nothing flushes the bitfield while paused, and up to FLUSH_BITV_EVERY_BYTES of
+        // pieces may not be in it on disk yet.
+        g.try_flush_bitv(&self.shared, false);
+
         let piece_tracker = g
             .pieces
             .take()
