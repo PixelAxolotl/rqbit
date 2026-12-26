@@ -50,23 +50,17 @@ pub enum TrackerCommsStatsState {
 #[derive(Default)]
 pub struct TrackerCommsStats {
     pub uploaded_bytes: u64,
+    /// What was downloaded from peers. Data that was on disk already does not count: a
+    /// tracker that keeps ratios would charge the user for it.
     pub downloaded_bytes: u64,
-    pub total_bytes: u64,
+    /// What is still missing of the selected files.
+    pub left_bytes: u64,
     pub torrent_state: TrackerCommsStatsState,
 }
 
 impl TrackerCommsStats {
-    pub fn get_left_to_download_bytes(&self) -> u64 {
-        let total = self.total_bytes;
-        let down = self.downloaded_bytes;
-        if total >= down {
-            return total - down;
-        }
-        0
-    }
-
     pub fn is_completed(&self) -> bool {
-        self.downloaded_bytes >= self.total_bytes
+        self.left_bytes == 0
     }
 }
 
@@ -78,6 +72,30 @@ impl TorrentStatsProvider for () {
     fn get(&self) -> TrackerCommsStats {
         Default::default()
     }
+}
+
+/// Most bytes of a tracker's answer. Thousands of peers fit in it.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read the body of a response, but not more than `max` bytes.
+pub async fn read_body(mut response: reqwest::Response, max: usize) -> anyhow::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > max {
+            bail!("the response is larger than {max} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// When to announce again. "min interval" is how soon a client may ask at most, not how often
+/// it should.
+fn announce_interval(interval: u64, min_interval: Option<u64>) -> Duration {
+    // A tracker that says 0 must not be asked in a loop.
+    const LEAST_SECS: u64 = 5;
+    let secs = interval.max(min_interval.unwrap_or(0)).max(LEAST_SECS);
+    Duration::from_secs(secs)
 }
 
 type Sender = tokio::sync::mpsc::Sender<SocketAddr>;
@@ -272,7 +290,7 @@ impl TrackerComms {
             port: self.announce_port,
             uploaded: stats.uploaded_bytes,
             downloaded: stats.downloaded_bytes,
-            left: stats.get_left_to_download_bytes(),
+            left: stats.left_bytes,
             compact: true,
             no_peer_id: false,
             event,
@@ -294,7 +312,7 @@ impl TrackerComms {
         if !response.status().is_success() {
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
-        let bytes = response.bytes().await?;
+        let bytes = read_body(response, MAX_RESPONSE_BYTES).await?;
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
@@ -313,9 +331,7 @@ impl TrackerComms {
         for peer in response.iter_peers() {
             self.tx.send(peer).await?;
         }
-        Ok(Duration::from_secs(
-            response.min_interval.unwrap_or(response.interval),
-        ))
+        Ok(announce_interval(response.interval, response.min_interval))
     }
 
     async fn task_single_tracker_monitor_udp(
@@ -401,7 +417,7 @@ impl TrackerComms {
             info_hash: self.info_hash,
             peer_id: self.peer_id,
             downloaded: stats.downloaded_bytes,
-            left: stats.get_left_to_download_bytes(),
+            left: stats.left_bytes,
             uploaded: stats.uploaded_bytes,
             event: match stats.torrent_state {
                 TrackerCommsStatsState::None => EVENT_NONE,
@@ -434,5 +450,87 @@ impl TrackerComms {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers every request with `body`, and keeps the request lines.
+    async fn serve(body: Vec<u8>) -> (Url, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0u8; 4096];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                let line = request.lines().next().unwrap_or("").to_owned();
+                seen.lock().unwrap().push(line);
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+        (url.parse().unwrap(), requests)
+    }
+
+    struct Stats;
+    impl TorrentStatsProvider for Stats {
+        fn get(&self) -> TrackerCommsStats {
+            TrackerCommsStats {
+                uploaded_bytes: 1,
+                downloaded_bytes: 2,
+                left_bytes: 3,
+                torrent_state: TrackerCommsStatsState::Live,
+            }
+        }
+    }
+
+    fn comms() -> TrackerComms {
+        TrackerComms {
+            info_hash: Id20::new([1; 20]),
+            peer_id: Id20::new([2; 20]),
+            stats: Box::new(Stats),
+            force_tracker_interval: None,
+            tx: tokio::sync::mpsc::channel(16).0,
+            announce_port: 1,
+            reqwest_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            key: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_tracker_is_asked_again_after_its_interval() {
+        let answer = b"d8:intervali1800e12:min intervali60e5:peers0:e";
+        let (url, requests) = serve(answer.to_vec()).await;
+        let wait = comms().tracker_one_request_http(&url, None).await.unwrap();
+        assert_eq!(wait, Duration::from_secs(1800));
+        let request = requests.lock().unwrap()[0].clone();
+        assert!(
+            request.contains("&uploaded=1&downloaded=2&left=3&"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn the_interval_is_sane() {
+        let secs = |interval, min| announce_interval(interval, min).as_secs();
+        assert_eq!(secs(1800, None), 1800);
+        assert_eq!(secs(60, Some(900)), 900);
+        assert_eq!(secs(0, Some(0)), 5);
+    }
+
+    #[tokio::test]
+    async fn an_endless_answer_is_cut_off() {
+        let (url, _) = serve(vec![b'x'; MAX_RESPONSE_BYTES + 1]).await;
+        let error = comms().tracker_one_request_http(&url, None).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("larger than"), "{error}");
     }
 }

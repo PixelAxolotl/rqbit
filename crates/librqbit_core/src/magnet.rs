@@ -19,6 +19,10 @@ pub enum MagnetError {
     NoInfoHash,
 }
 
+/// Most files a link may select with `so=`. Ranges are expanded in memory, so
+/// `so=0-99999999999` would take all of it.
+const MAX_SELECTED_FILES: usize = 100_000;
+
 impl Magnet {
     pub fn as_id20(&self) -> Option<Id20> {
         self.id20
@@ -111,12 +115,19 @@ impl Magnet {
                             let maybe_start_idx: Result<usize, _> = start.parse();
                             let maybe_end_idx: Result<usize, _> = end.parse();
                             if let (Ok(start_idx), Ok(end_idx)) = (maybe_start_idx, maybe_end_idx) {
+                                let count = end_idx.saturating_sub(start_idx);
+                                if count >= MAX_SELECTED_FILES - files.len() {
+                                    anyhow::bail!("the link selects too many files");
+                                }
                                 files.extend(start_idx..=end_idx);
                             }
                         } else {
                             // Handling single file index
                             let idx = file_desc.parse();
                             if let Ok(idx) = idx {
+                                if files.len() >= MAX_SELECTED_FILES {
+                                    anyhow::bail!("the link selects too many files");
+                                }
                                 files.push(idx);
                             }
                         }
@@ -195,6 +206,20 @@ mod tests {
     fn test_parse_magnet_as_url() {
         let magnet = "magnet:?xt=urn:btih:a621779b5e3d486e127c3efbca9b6f8d135f52e5&dn=rutor.info_%D0%92%D0%BE%D0%B9%D0%BD%D0%B0+%D0%B1%D1%83%D0%B4%D1%83%D1%89%D0%B5%D0%B3%D0%BE+%2F+The+Tomorrow+War+%282021%29+WEB-DLRip+%D0%BE%D1%82+MegaPeer+%7C+P+%7C+NewComers&tr=udp://opentor.org:2710&tr=udp://opentor.org:2710&tr=http://retracker.local/announce";
         dbg!(url::Url::parse(magnet).unwrap());
+    }
+
+    #[test]
+    fn test_a_link_selects_a_limited_number_of_files() {
+        let parse = |so: &str| {
+            let hash = "a621779b5e3d486e127c3efbca9b6f8d135f52e5";
+            Magnet::parse(&format!("magnet:?xt=urn:btih:{hash}&so={so}"))
+        };
+        let selected = parse("0-99999").unwrap().get_select_only().unwrap();
+        assert_eq!(selected.len(), 100_000);
+        assert!(parse("0-100000").is_err());
+        assert!(parse("0-99999,5").is_err());
+        assert!(parse("0-99999,5-6").is_err());
+        assert!(parse(&format!("0-{}", usize::MAX)).is_err());
     }
 
     #[test]

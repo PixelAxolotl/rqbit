@@ -185,11 +185,12 @@ async fn torrent_from_url(
     if !response.status().is_success() {
         bail!("GET {} returned {}", url, response.status())
     }
-    let b = response
-        .bytes()
+    // The piece hashes of a large collection take several MiB.
+    const MAX_TORRENT_BYTES: usize = 64 * 1024 * 1024;
+    let b = tracker_comms::read_body(response, MAX_TORRENT_BYTES)
         .await
         .with_context(|| format!("error reading response body from {url}"))?;
-    torrent_from_bytes(b).context("error decoding torrent")
+    torrent_from_bytes(b.into()).context("error decoding torrent")
 }
 
 fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
@@ -2125,8 +2126,11 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
         use tracker_comms::TrackerCommsStatsState as S;
 
         tracker_comms::TrackerCommsStats {
-            downloaded_bytes: stats.progress_bytes,
-            total_bytes: stats.total_bytes,
+            downloaded_bytes: stats
+                .live
+                .as_ref()
+                .map_or(0, |live| live.snapshot.downloaded_and_checked_bytes),
+            left_bytes: stats.total_bytes.saturating_sub(stats.progress_bytes),
             uploaded_bytes: stats.uploaded_bytes,
             torrent_state: match stats.state {
                 TS::Initializing { .. } => S::Initializing,
